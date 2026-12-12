@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.59-REI-REJOIN"
-BUILD_TIME = "2026-12-12 19:10:00 UTC"
+BUILD_VERSION = "v6.9.60-REI-REJOIN"
+BUILD_TIME = "2026-12-12 19:30:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -1041,6 +1041,22 @@ def list_cookie_file_candidates():
         except OSError:
             pass
     return found
+
+def browse_for_cookie_file():
+    """Use Termux:API's system document picker (if installed) so the user can tap-select
+    a file instead of typing a path, for Option 13. Returns the local path the picked
+    file's content was copied to, or None if termux-api isn't installed, the user
+    cancelled, or nothing came back within the timeout. Needs Termux itself visible/
+    foreground on screen: triggered from a background shell (no visible app to host the
+    picker window) the picker activity starts but its window never actually draws."""
+    if shutil.which('termux-storage-get') is None:
+        return None
+    dest = os.path.join(os.path.expanduser('~'), '.reiya_picked_cookie_file.txt')
+    try:
+        subprocess.run(['termux-storage-get', dest], timeout=120)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    return dest if os.path.isfile(dest) and os.path.getsize(dest) > 0 else None
 
 def parse_login_cookies_file(path):
     """Parse '<Label>_Place_ID = <id>' then 'Account_ID = <cookie>' pairs (blank-
@@ -2681,8 +2697,20 @@ def interactive_menu():
                     print(f"  {i}. {c}")
             else:
                 print("\nNo .txt files found in ~ (or ~/storage/shared, if termux-setup-storage has been run).")
+            has_browse = shutil.which('termux-storage-get') is not None
+            if has_browse:
+                print("  B. Browse (opens the system file picker; needs Termux:API)")
             sel = prompt(f"Pick a number above, or type a path [{cur_path}]: ").strip()
-            new_path = candidates[int(sel) - 1] if sel.isdigit() and 1 <= int(sel) <= len(candidates) else sel
+            if has_browse and sel.lower() == 'b':
+                print("Opening the file picker -- check your screen and pick the file...")
+                picked = browse_for_cookie_file()
+                new_path = picked or ''
+                if not picked:
+                    print("[!] No file was picked (cancelled, timed out, or Termux:API isn't responding).")
+            elif sel.isdigit() and 1 <= int(sel) <= len(candidates):
+                new_path = candidates[int(sel) - 1]
+            else:
+                new_path = sel
             if new_path:
                 config['login_cookies_path'] = new_path
                 save_config()
