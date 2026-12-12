@@ -36,9 +36,21 @@ import base64
 import copy
 import sqlite3
 
+_builtin_print = print
+def print(*args, **kwargs):
+    """Shadow the builtin everywhere in this module: on a pty that doesn't translate
+    '\\n' to CRLF (the same root cause documented for render_live_dashboard's out()),
+    plain print() only moves the cursor down a row without returning it to column 0,
+    producing the exact staircase/overlap seen in the plain CLI menu (not just the
+    live dashboard, which already had its own out()/CRLF fix). Explicit '\\r\\n' makes
+    every print() in the script immune to that, menu included. Callers that already
+    pass their own end= (one site: a bare ANSI clear-screen sequence) are untouched."""
+    kwargs.setdefault('end', '\r\n')
+    _builtin_print(*args, **kwargs)
+
 # Script version & timestamp
-BUILD_VERSION = "v6.9.56-REI-REJOIN"
-BUILD_TIME = "2026-12-12 17:55:00 UTC"
+BUILD_VERSION = "v6.9.57-REI-REJOIN"
+BUILD_TIME = "2026-12-12 18:15:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
