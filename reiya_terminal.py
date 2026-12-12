@@ -34,11 +34,10 @@ import urllib.parse
 import select
 import base64
 import copy
-import math
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.38-REI-REJOIN"
-BUILD_TIME = "2026-12-12 01:11:57 UTC"
+BUILD_VERSION = "v6.9.52-REI-REJOIN"
+BUILD_TIME = "2026-12-12 02:04:24 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -89,8 +88,9 @@ DEFAULT_CONFIG = {
     'webhook_interval': 60,
     'autoexecute_path': '/sdcard/Delta/Autoexecute',
     'home_rejoin_enabled': True,
-    'lock_rotation': True,  # lock the screen to landscape so clones can't auto-rotate (needs root)
-    'auto_sort': True,  # tile the Noka clone windows into a screen-filling grid after (re)launch
+    'force_landscape': True,  # landscape while a selected clone runs; original rotation restored when none do (needs root)
+    'rotation_backup': None,  # {'accel': .., 'user': ..} saved before forcing, so a crash can still be undone
+    'auto_sort': True,  # open each Noka clone window in its own small top-right slot (set before it starts)
     # Grace period before a running package stuck on 'Unknown' is force-stopped and
     # relaunched. 0 = rejoin on the first Unknown reading (Home Rejoin turns it off).
     'unknown_stall_seconds': 0,
@@ -234,17 +234,67 @@ def check_su_works():
     out = run_cmd("su -c 'id'", timeout=2).stdout
     return 'uid=0' in out or 'root' in out.lower()
 
-_rotation_locked_at = 0.0
+_rotation_applied_at = 0.0
 
-def lock_rotation(force=False):
-    """Turn off auto-rotate and pin the screen to landscape (needs root; no-op otherwise).
-    Re-applied at most every 30s because a clone or the cloud-phone panel can undo it."""
-    global _rotation_locked_at
+def _get_rotation_setting(name):
+    out = (run_cmd(f"su -c 'settings get system {name}'", timeout=3).stdout or '').strip()
+    return out if out.lstrip('-').isdigit() else None
+
+def force_landscape(force=False):
+    """Keep the screen in landscape while clones run. Killing or restarting a clone resets the
+    phone's rotation, so the real setting is re-read and re-applied whenever it is not
+    landscape (rechecked at most every 10s unless force=True, which launches use). The user's
+    own settings are saved first (also in the config file) so restore_rotation() can put them
+    back exactly. Needs root."""
+    global _rotation_applied_at
     now = time.time()
-    if not force and now - _rotation_locked_at < 30:
+    if not force and now - _rotation_applied_at < 10:
         return
-    _rotation_locked_at = now
+    _rotation_applied_at = now
+    accel, user = _get_rotation_setting('accelerometer_rotation'), _get_rotation_setting('user_rotation')
+    if accel is None or user is None:
+        return  # no root / unreadable: change nothing rather than lose the original values
+    landscape = (accel == '0' and user == '1')
+    if not config.get('rotation_backup') and not landscape:
+        config['rotation_backup'] = {'accel': accel, 'user': user}
+        save_config()
+    if landscape:
+        return
     run_cmd("su -c 'settings put system accelerometer_rotation 0; settings put system user_rotation 1'", timeout=4)
+    time.sleep(1.5)  # a window that starts mid-rotation is clamped to the portrait width
+
+_hold_until = 0.0
+_hold_thread = None
+
+def hold_landscape(seconds=20):
+    """Right after a launch the phone can flip to portrait for a moment (a restart resets the
+    rotation setting), and a flip makes the clone's floating window clamp to the portrait width
+    and overwrite its saved slot. So re-assert landscape every 0.2s in the background for a
+    while; this is what kept a restarted clone in its slot when tested."""
+    global _hold_until, _hold_thread
+    _hold_until = max(_hold_until, time.time() + seconds)
+    if _hold_thread and _hold_thread.is_alive():
+        return
+    def work():
+        while time.time() < _hold_until:
+            if _get_rotation_setting('user_rotation') != '1':
+                run_cmd("su -c 'settings put system accelerometer_rotation 0; settings put system user_rotation 1'", timeout=3)
+            time.sleep(0.2)
+    _hold_thread = threading.Thread(target=work, daemon=True)
+    _hold_thread.start()
+
+def restore_rotation():
+    """Put the rotation settings back to what they were before force_landscape()."""
+    global _rotation_applied_at
+    backup = config.get('rotation_backup')
+    if not backup:
+        return
+    accel, user = str(backup.get('accel', '')), str(backup.get('user', ''))
+    if accel.lstrip('-').isdigit() and user.lstrip('-').isdigit():
+        run_cmd(f"su -c 'settings put system accelerometer_rotation {accel}; settings put system user_rotation {user}'", timeout=4)
+    config['rotation_backup'] = None
+    _rotation_applied_at = 0.0
+    save_config()
 
 def clear_terminal_screen():
     """Clear terminal screen completely preventing duplicate overlapping headers."""
@@ -254,9 +304,14 @@ def clear_terminal_screen():
         print("[H[2J[3J", end="")
 
 def prompt(text=''):
+    """input() that first discards stray keystrokes. Some Android terminals / cloud-phone
+    viewers send Enter twice (CR then LF); the second one would answer the NEXT prompt
+    with an empty line, so flush, give a late one time to land, and flush again."""
     try:
-        if os.name == 'posix':
+        if os.name == 'posix' and sys.stdin.isatty():
             import termios
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+            time.sleep(0.25)
             termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
     except Exception:
         pass
@@ -307,6 +362,14 @@ _ROBLOX_KEYWORDS = (
     'codex', 'fluxus', 'trigon', 'vegas', 'hydrogen', 'evon', 'krnl',
 )
 _roblox_pkg_cache = (0.0, [])
+_seen_roblox_pkgs = set()
+
+def get_launcher_roblox_packages():
+    """Packages whose launcher activity is a Roblox class (com.roblox.client.*): every clone
+    keeps that class even when the package name has no Roblox keyword. Needs root; else empty."""
+    out = run_cmd("su -c 'cmd package query-activities --brief -a android.intent.action.MAIN "
+                  "-c android.intent.category.LAUNCHER'", timeout=6).stdout or ''
+    return set(re.findall(r'(?m)^\s*([A-Za-z0-9._]+)/com\.roblox\.client\.', out))
 ROBLOX_PKG_CACHE_TTL = 30  # seconds; full package scans fork several shells
 
 def get_roblox_packages(force=False):
@@ -317,7 +380,10 @@ def get_roblox_packages(force=False):
     if not force and _roblox_pkg_cache[1] and now - _roblox_pkg_cache[0] < ROBLOX_PKG_CACHE_TTL:
         return list(_roblox_pkg_cache[1])
     found = {p for p in get_installed_packages() if any(k in p.lower() for k in _ROBLOX_KEYWORDS)}
+    found.update(get_launcher_roblox_packages())  # clones whose name has no Roblox keyword
+    found.update(_seen_roblox_pkgs)               # a slow/partial scan must not drop known clones
     found.update(config.get('selected_packages', []))
+    _seen_roblox_pkgs.update(p for p in found if valid_pkg(p))
     _roblox_pkg_cache = (now, sorted(found))
     return list(_roblox_pkg_cache[1])
 
@@ -428,71 +494,52 @@ def _build_launch_urls(game_id):
     return f'roblox://placeId={place_id}', f'https://www.roblox.com/games/{place_id}'
 
 # ------------------------------------------------------------------------------
-# Window sorting. Noka clones draw their own floating window inside a fullscreen
-# task, so Android's `am task resize` can't move them. Each window is a game surface
-# with a 128px title bar above it and 64px transparent resize strips just outside
-# its edges: dragging the title moves it, dragging the right/bottom strip resizes it.
+# Window placement. Noka clones draw their own floating window and read its saved
+# position from App Cloner prefs ONLY when the process starts. So a window is placed by
+# writing its slot into those prefs just before a cold launch: no dragging, no resizing
+# of running windows, no gestures.
 # ------------------------------------------------------------------------------
-NOKA_TITLE_H = 128
-NOKA_STRIP = 64
 STATUS_BAR_H = 48
-SORT_TOLERANCE = 12
-# Launch dispatches and screen-global sorting gestures must never overlap.
+TITLE_BAR_DP = 48            # Noka's title bar above the game surface, in dp
+CORNER_WIDTH_FRAC = 0.35     # largest slot width as a fraction of the screen width
+CORNER_ASPECT = 0.7          # game surface height / width
+MIN_WIDTH_FRAC = 0.12
+# Launch dispatches must never overlap.
 _APP_CONTROL_LOCK = threading.RLock()
+_title_bar_px = None
 
+def get_title_bar_height():
+    """Title bar height in px (48dp scales with the phone's density; measured 102px at 340dpi)."""
+    global _title_bar_px
+    if _title_bar_px is None:
+        found = re.findall(r'density:\s*(\d+)', run_cmd("su -c 'wm density'", timeout=3).stdout or '')
+        _title_bar_px = round(TITLE_BAR_DP * int(found[-1]) / 160) if found else 102
+    return _title_bar_px
 
-def sort_targets(count, width, height):
-    """Game-surface rects (x, y, w, h), one per window, tiling the screen in the
-    rows x cols grid whose surfaces come closest to 16:10 (6 -> 3x2, 8 -> 4x2)."""
+def window_slots(count, width, height, title_h):
+    """Game-surface rects (x, y, w, h), one per window, packed against the TOP-RIGHT corner:
+    window 1 in the corner, the next ones to its left, then a new row below. The slot size
+    starts at CORNER_WIDTH_FRAC of the screen and shrinks until all `count` windows fit
+    without overlapping each other or leaving the screen."""
     usable = height - STATUS_BAR_H
-    best = None
-    for cols in range(1, count + 1):
-        rows = -(-count // cols)
-        surface_h = usable / rows - NOKA_TITLE_H
-        if surface_h < 100:
-            continue
-        cost = abs(math.log(width / cols / surface_h / 1.6)) + 0.15 * (cols * rows - count)
-        if best is None or cost < best[0]:
-            best = (cost, cols, rows)
-    cols, rows = (best[1], best[2]) if best else (count, 1)
-    cell_w, cell_h = width // cols, usable // rows
-    w = min(cell_w, width - NOKA_STRIP)  # the right strip must stay on screen to be dragged
-    return [((i % cols) * cell_w, STATUS_BAR_H + (i // cols) * cell_h + NOKA_TITLE_H, w, cell_h - NOKA_TITLE_H)
+    frac = CORNER_WIDTH_FRAC
+    while True:
+        w = int(width * frac)
+        h = int(w * CORNER_ASPECT)
+        cell_h = h + title_h
+        rows, cols = usable // cell_h, width // w
+        if (rows >= 1 and cols >= 1 and rows * cols >= count) or frac <= MIN_WIDTH_FRAC:
+            break
+        frac -= 0.02
+    cols, rows = max(1, cols), max(1, rows)
+    return [(max(0, width - (i % cols + 1) * w), STATUS_BAR_H + (i // cols) * cell_h + title_h, w, h)
             for i in range(count)]
-
-_WINDOW_BLOCK = r'(?:(?!\n  Window #).)*?'
-
-def get_noka_frames(packages):
-    """{package: (x, y, w, h)} of each clone's floating game surface that is on screen,
-    from one `dumpsys window`. A window hidden behind a fullscreen app or collapsed into
-    its bubble reports isReadyForDisplay()=false and is left out."""
-    out = run_cmd("su -c 'dumpsys window windows'", timeout=8).stdout or ''
-    frames = {}
-    for m in re.finditer(r'Window\{\w+ u\d+ ([\w.]+)/[\w.$]*ActivityNativeMain\}:' + _WINDOW_BLOCK +
-                         r'isReadyForDisplay\(\)=true' + _WINDOW_BLOCK +
-                         r'mFrame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]', out, re.S):
-        if m.group(1) in packages:
-            x1, y1, x2, y2 = (int(m.group(i)) for i in range(2, 6))
-            frames[m.group(1)] = (x1, y1, x2 - x1, y2 - y1)
-    return frames
-
-def restore_collapsed_window(package):
-    """Tap the floating bubble a collapsed Noka window leaves behind. True if there was one."""
-    out = run_cmd("su -c 'dumpsys window windows'", timeout=8).stdout or ''
-    m = re.search(r'Window\{\w+ u\d+ ' + re.escape(package) + r'\}:' + _WINDOW_BLOCK + r'ty=APPLICATION_OVERLAY' +
-                  _WINDOW_BLOCK + r'mFrame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]', out, re.S)
-    if not m:
-        return False
-    x1, y1, x2, y2 = (int(m.group(i)) for i in range(1, 5))
-    run_cmd(f"su -c 'input tap {(x1 + x2) // 2} {(y1 + y2) // 2}'", timeout=5)
-    time.sleep(1.5)
-    return True
 
 def set_window_prefs(package, rect):
     """Write the grid cell into the clone's App Cloner floating-window prefs (left/top/right/
     bottom of the game surface). A window STARTED afterwards opens exactly there, so a fresh
     launch needs no dragging at all. A running app keeps its in-memory position and ignores
-    the edit until its next start, which is why place_window() still exists for those."""
+    the edit until its next start."""
     if not valid_pkg(package):
         return False
     path = f"/data/data/{package}/shared_prefs/{package}_preferences.xml"
@@ -502,70 +549,27 @@ def set_window_prefs(package, rect):
     x, y, w, h = rect
     for side, value in (('left', x), ('top', y), ('right', x + w), ('bottom', y + h)):
         xml = re.sub(rf'(app_cloner_current_window_{side}" value=")\d+', rf'\g<1>{value}', xml)
-    # Overwrite in place (cat >) so the file keeps the app's owner and permissions.
-    try:
-        subprocess.run(['su', '-c', f'cat > {path}'], input=xml, text=True, timeout=5, check=True)
-    except Exception:
+    # Overwrite in place (cat >) so the file keeps the app's owner and permissions. Go through
+    # run_cmd so `su` is mapped to `vu` on cloud phones that have no su binary.
+    payload = base64.b64encode(xml.encode('utf-8')).decode('ascii')
+    if run_cmd(f"su -c 'echo {payload} | base64 -d > {path}'", timeout=6).returncode != 0:
         return False
-    return True
+    written = run_cmd(f"su -c 'cat {path}'", timeout=5).stdout or ''
+    return all(f'app_cloner_current_window_{side}" value="{value}"' in written
+               for side, value in (('left', x), ('top', y), ('right', x + w), ('bottom', y + h)))
 
-def _drag(x1, y1, x2, y2):
-    run_cmd(f"su -c 'input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} 400'", timeout=6)
-    time.sleep(0.7)
-
-def place_window(package, target, width, height):
-    """Serialize sorting with launches and other sort requests."""
-    with _APP_CONTROL_LOCK:
-        return _place_window_locked(package, target, width, height)
-
-
-def _place_window_locked(package, target, width, height):
-    """Move/resize one clone window until its game surface matches `target`. True on success."""
-    if not valid_pkg(package):
-        return False
-    tx, ty, tw, th = target
-    raise_cmd = f"su -c 'am start -f 0x10020000 -n {package}/com.roblox.client.ActivityNativeMain'"  # task to front
-    run_cmd(raise_cmd, timeout=5)
-    time.sleep(1)
-    for _ in range(10):
-        frame = get_noka_frames([package]).get(package)
-        if frame is None and restore_collapsed_window(package):
-            run_cmd(raise_cmd, timeout=5)
-            time.sleep(1)
-            frame = get_noka_frames([package]).get(package)
-        if frame is None or (frame[2] >= width - 4 and frame[3] >= height - 80):
-            return False  # not on screen, or maximized (no title/strips to grab)
-        x, y, w, h = frame
-        dw, dh = tw - w, th - h
-        if max(abs(dw), abs(dh), abs(tx - x), abs(ty - y)) <= SORT_TOLERANCE:
-            return True
-        grab_x, grab_y = x + 100, y - NOKA_TITLE_H // 2  # on the title bar, clear of its buttons
-        edge = NOKA_STRIP // 2
-        if abs(dw) > SORT_TOLERANCE or abs(dh) > SORT_TOLERANCE:
-            horizontal = abs(dw) > SORT_TOLERANCE
-            sx, sy = (x + w + edge, y + h // 2) if horizontal else (x + w // 2, y + h + edge)
-            ex, ey = (sx + dw, sy) if horizontal else (sx, sy + dh)
-            if sx <= width - 2 and sy <= height - 2 and 4 <= ex <= width - 2 and STATUS_BAR_H <= ey <= height - 2:
-                _drag(sx, sy, ex, ey)
-                continue
-            # The strip (or where the drag would end) is off screen: move the window up/left first.
-            nx = max(0, min(x, width - 2 - edge - max(w, tw)))
-            ny = max(NOKA_TITLE_H, min(y, height - 2 - edge - max(h, th)))
-            if (nx, ny) == (x, y):
-                return False
-            tx_move, ty_move = nx - x, ny - y
-        else:
-            tx_move, ty_move = tx - x, ty - y
-        _drag(grab_x, grab_y, grab_x + tx_move, grab_y + ty_move)
-    return False
-
-def sort_windows(packages, only=None):
-    """Tile the clone windows of `packages` into the grid (slot = position in the list).
-    `only` limits which ones are touched. Returns {package: placed_ok}."""
+def package_slot(package, packages):
+    """(x, y, w, h) slot for `package` (its position in `packages`) on the current screen."""
     width, height = get_screen_size()
-    return {pkg: place_window(pkg, target, width, height)
-            for pkg, target in zip(packages, sort_targets(len(packages), width, height))
-            if only is None or pkg in only}
+    return window_slots(len(packages), width, height, get_title_bar_height())[packages.index(package)]
+
+def place_package(package, packages):
+    """Write `package`'s slot so its next cold start opens there."""
+    return set_window_prefs(package, package_slot(package, packages))
+
+def place_packages(packages):
+    """Write every package's slot. Returns {package: written_ok}."""
+    return {pkg: place_package(pkg, packages) for pkg in packages}
 
 _private_share_urls = {}  # (package, share code) -> (monotonic expiry, resolved URLs)
 
@@ -635,8 +639,6 @@ def _resolve_private_share_urls(package, navigation_url):
 
 def launch_game(package, game_id, prefer='component'):
     """True: accepted; False: failed; None: dispatch outcome unknown (do not retry now)."""
-    if config.get('lock_rotation', True):
-        lock_rotation()
     with _APP_CONTROL_LOCK:
         return _launch_game_locked(package, game_id, prefer)
 
@@ -741,6 +743,7 @@ def _extract_roblox_identity(text):
         return '', ''
 
     username_patterns = [
+        r'UserName"?%3a"?([A-Za-z0-9_]{3,20})',  # URL-encoded join ticket in Player logs
         r'name=["\'](?:username|user_name|UserName|last_username|account_name|logged_in_user|ROBLOX_USERNAME)["\'][^>]*>\s*([A-Za-z0-9_]{3,20})\s*</',
         r'["\']?(?:username|user_name|UserName|last_username|account_name|logged_in_user|ROBLOX_USERNAME)["\']?\s*[:=]\s*["\']([A-Za-z0-9_]{3,20})["\']',
         r'\b(?:Username|user_name|UserName|Logged\s+in\s+as|LocalPlayer\s+UserName)\s*[:=]?\s*["\']?([A-Za-z0-9_]{3,20})["\']?',
@@ -769,7 +772,7 @@ def _extract_roblox_identity(text):
     return '', ''
 
 def get_roblox_username(package):
-    """Detect the logged-in Roblox account for a clone from its Player logs and shared_prefs (from commit f55b982)."""
+    """Detect the logged-in Roblox account for a clone from its newest Player logs."""
     if not valid_pkg(package):
         return ''
 
@@ -781,13 +784,14 @@ def get_roblox_username(package):
         if now - ts < ttl:
             return name
 
-    prefs_dir = f"/data/data/{package}/shared_prefs"
-
+    # Logs only: shared_prefs hold Roblox settings-cache junk (UserIds...) with huge lines, no name.
     cmd = (
         f"su -c '"
         f"LOGFILES={_newest_logs_sh(package, 3)}; "
-        f"if [ -n \"$LOGFILES\" ]; then tail -n 800 $LOGFILES 2>/dev/null; fi; "
-        f"if [ -d \"{prefs_dir}\" ]; then grep -h -E -i \"(user(name|_name)|user(id|_id))\" {prefs_dir}/*.xml 2>/dev/null | head -n 200; fi"
+        f"for pat in \"UserName[^,]{{0,40}}\" \"userid:[0-9]{{6,}}\"; do "
+        f"for f in $LOGFILES; do r=$(grep -ahoE \"$pat\" \"$f\" 2>/dev/null | tail -n 3); "
+        f"if [ -n \"$r\" ]; then echo \"$r\"; break 2; fi; done; done; "
+        f"true"  # vu can drop ALL output when the last command exits non-zero
         f"'"
     )
 
@@ -816,6 +820,11 @@ def get_roblox_username(package):
 
     _roblox_username_cache[package] = ('', now)
     return ''
+
+def get_logged_in_name(package, cfg=None):
+    """Custom name, else the detected logged-in Roblox username, else '-' (never a guessed alias)."""
+    return ((cfg or config).get('package_account_names', {}).get(package)
+            or get_roblox_username(package) or '-')
 
 def get_package_username(package, cfg, idx):
     """Resolve active Roblox username for package using commit f55b982 logic."""
@@ -939,18 +948,19 @@ def launch_packages_in_order(packages, cfg, stop_event=None):
         if delay and stop_event.wait(delay):
             return False
         print(f"Launching {pkg}; next app waits {CLONE_LAUNCH_DELAY_SECONDS} seconds, not for Ingame...")
+        if cfg.get('force_landscape', True):
+            force_landscape(force=True)  # the window must start in landscape or it is clamped to the portrait width
+        if cfg.get('auto_sort', True):  # a window that STARTS now opens already in its slot
+            place_package(pkg, packages)
         outcome = launch_game(pkg, gid)
+        if cfg.get('force_landscape', True):
+            hold_landscape()
         next_launch_at = time.monotonic() + CLONE_LAUNCH_DELAY_SECONDS
         attempted.add(pkg)
         if outcome is not True:
             all_ok = False
             print(f"[{pkg}] " + ('Dispatch outcome unknown; no immediate fallback.' if outcome is None
                                   else 'Launch failed; continuing with the next app after the delay.'))
-    if attempted and cfg.get('auto_sort', True):
-        # Let the final app create its window, then sort without gating launches.
-        if stop_event.wait(6):
-            return False
-        sort_windows(packages, only=attempted)
     return all_ok
 
 
@@ -1427,7 +1437,6 @@ class TerminalRejoinLoop:
         self.app_ram_thread = None
         self.cache_clear_thread = None
         self.recent_logs = []
-        self.sort_thread = None
         self.stop_event = None
         self.state_lock = threading.RLock()
 
@@ -1522,6 +1531,8 @@ class TerminalRejoinLoop:
             self.app_ram_thread = None
         if self.thread and self.thread is not threading.current_thread():
             self.thread.join(timeout=8)
+        if config.get('rotation_backup') and not get_running_packages(get_target_packages(config)):
+            restore_rotation()  # clones are gone: back to the user's rotation
         self.log("Auto rejoin loop stopped.")
 
     def render_live_dashboard(self, cfg):
@@ -1792,45 +1803,6 @@ class TerminalRejoinLoop:
         state = {pkg: {'attempts': 0, 'next': 0.0, 'missed': 0, 'log_at': 0.0, 'state': 'loading', 'relinks': 0} for pkg in packages}
         last_window_check = 0.0
         next_launch_at = 0.0  # monotonic deadline shared by all initial/rejoin dispatches
-        sort_requested = {}
-        sorted_for = {}   # pkg -> launch timestamp whose window is already sorted (or given up on)
-        sort_tries = {}
-        SORT_DELAY = 6    # seconds after a launch before its window exists to be dragged
-
-        def maybe_sort(now, running):
-            """Tile windows of freshly (re)launched packages, in a thread so rejoin checks keep running."""
-            if not auto_sort or (self.sort_thread and self.sort_thread.is_alive()):
-                return
-            for pkg in packages:
-                if pkg in running:
-                    sort_requested.setdefault(pkg, now)
-            pending = {pkg: sort_requested[pkg] for pkg in packages
-                       if pkg in running and now - sort_requested[pkg] >= SORT_DELAY
-                       and sorted_for.get(pkg) != sort_requested[pkg]}
-            if not pending:
-                return
-
-            def work():
-                results = {}
-                for pkg, launched in pending.items():
-                    with _APP_CONTROL_LOCK:
-                        if stop_event.is_set():
-                            return
-                        if sort_requested.get(pkg) != launched:
-                            continue
-                        results.update(sort_windows(packages, only={pkg}))
-                for pkg, launched in pending.items():
-                    if pkg not in results:
-                        continue  # a launch-gate deferral is not a failed sorting attempt
-                    sort_tries[pkg] = sort_tries.get(pkg, 0) + 1
-                    if results.get(pkg) or sort_tries[pkg] >= 3:
-                        sorted_for[pkg], sort_tries[pkg] = launched, 0
-                if any(results.values()):
-                    self.log(f"Windows sorted: {sum(results.values())}/{len(results)} placed")
-
-            self.sort_thread = threading.Thread(target=work, daemon=True)
-            self.sort_thread.start()
-
         def launch(pkg, reason, prefer='component', cold=False):
             nonlocal next_launch_at
             with _APP_CONTROL_LOCK:
@@ -1840,21 +1812,20 @@ class TerminalRejoinLoop:
                 if delay > 0:
                     self.set_status(pkg, 'Queued', last_result=f"Next launch in {delay:.1f}s (5-second spacing)")
                     return False
-                if self.sort_thread and self.sort_thread.is_alive():
-                    self.set_status(pkg, 'Queued', last_result='Waiting for window sorting')
-                    return False
+                if cfg.get('force_landscape', True):
+                    force_landscape(force=True)  # before the window starts, so its saved slot matches landscape
                 st = state[pkg]
                 self.last_launch[pkg] = time.time()
                 st['state'] = 'loading'
-                if auto_sort and cold:  # pre-place a process about to START, without gestures
-                    width, height = get_screen_size()
-                    set_window_prefs(pkg, sort_targets(len(packages), width, height)[packages.index(pkg)])
+                if auto_sort and cold:  # a process about to START opens in its slot
+                    place_package(pkg, packages)
                 ok = launch_game(pkg, _resolve_package_game_id(pkg, cfg), prefer=prefer)
+                if cfg.get('force_landscape', True):
+                    hold_landscape()
                 # Cooldown/grace start after dispatch finishes, not before slow su calls.
                 completed = time.time()
                 next_launch_at = time.monotonic() + CLONE_LAUNCH_DELAY_SECONDS
                 self.last_launch[pkg] = completed
-                sort_requested[pkg] = completed
                 st.update(attempts=st['attempts'] + 1, next=completed + cooldown, missed=0, state='loading')
                 result = 'accepted' if ok else ('dispatch unknown; checking state before retry' if ok is None else 'failed')
                 self.set_status(pkg, 'Launching' if ok is not False else 'Launch Failed',
@@ -1866,9 +1837,6 @@ class TerminalRejoinLoop:
             delay = next_launch_at - time.monotonic()
             if delay > 0:
                 self.set_status(pkg, 'Queued', last_result=f"Next launch in {delay:.1f}s (5-second spacing)")
-                return False
-            if self.sort_thread and self.sort_thread.is_alive():
-                self.set_status(pkg, 'Queued', last_result='Waiting for window sorting')
                 return False
             st = state[pkg]
             if now < st['next']:
@@ -1905,6 +1873,7 @@ class TerminalRejoinLoop:
                 self.set_status(pkg, 'Stopped')
             return
 
+        none_since = None
         while self.running and not stop_event.is_set():
             try:
                 now = time.time()
@@ -1912,6 +1881,14 @@ class TerminalRejoinLoop:
                 if running is None:  # probe failed; keep current state and retry next cycle
                     stop_event.wait(poll)
                     continue
+                if cfg.get('force_landscape', True):
+                    if running:
+                        none_since = None
+                        force_landscape()
+                    else:  # none running for 20s (not just a rejoin gap): back to the user's rotation
+                        none_since = none_since or now
+                        if now - none_since >= 20:
+                            restore_rotation()
 
                 # A closed window can leave a cached PID. Confirm its absence
                 # twice before relaunching; an unavailable dump never counts.
@@ -1969,7 +1946,6 @@ class TerminalRejoinLoop:
                             self.set_status(pkg, 'Ingame', attempts=0, last_result='Game join confirmed by log')
                         else:
                             self.set_status(pkg, 'Unknown', attempts=st['attempts'], last_result='Waiting for game state')
-                maybe_sort(now, running)
             except Exception as e:
                 self.log(f"[!] Rejoin cycle error (continuing): {e}")
 
@@ -2033,7 +2009,7 @@ def show_status():
         ram = format_process_ram(get_process_ram(pkg)) if running else 'N/A'
         selected = "*" if pkg in config.get('selected_packages', []) else " "
         pkg_gname = _resolve_package_game_name(pkg, config)
-        print(f" [{selected}] {pkg:<30} [{status_str:<7}] Game: {pkg_gname:<18} RAM: {ram}")
+        print(f" [{selected}] {pkg:<22} {get_logged_in_name(pkg):<16} [{status_str:<7}] Game: {pkg_gname:<18} RAM: {ram}")
     print("=" * 60)
 
 def pause():
@@ -2058,21 +2034,24 @@ def ask_bool(label, key):
         config[key] = (value == 'y')
 
 def pick_game(header, allow_skip=False, id_width=15):
-    """Show preset games and read a choice. Returns (name, id), or None when skipped."""
+    """Show preset games and read a choice. Returns (name, id), or None when cancelled.
+    Blank lines are ignored (some terminals send stray Enters), so only S cancels."""
     print(header)
     for idx, (gname, gid) in enumerate(PRESET_GAMES, 1):
         print(f"  {idx}. {gname} (ID: {gid})")
     print("  C. Custom Place ID or Private Server Link")
-    if allow_skip:
-        print("  S. Skip (keep current setting)")
+    print("  S. Cancel (keep current setting)")
     while True:
         choice = prompt("Choice: ").strip()
-        if allow_skip and (choice.upper() == 'S' or not choice):
+        if choice.upper() == 'S' or (not choice and allow_skip):
             return None
+        if not choice:
+            continue  # stray Enter: re-ask silently instead of an "Invalid choice ''" flood
         if choice.upper() == 'C':
-            gid = prompt("  Enter Place ID / Link: ").strip()
+            gid = prompt("  Enter Place ID / Link (S to go back): ").strip()
+            if gid.upper() == 'S':
+                continue
             if not gid:
-                print("  [!] No Place ID / Link entered. Try again.")
                 continue
             if not _build_launch_urls(gid):
                 print("  [!] Invalid game setting. Enter a Place ID, Roblox game link, or private Server share link.")
@@ -2080,7 +2059,7 @@ def pick_game(header, allow_skip=False, id_width=15):
             return (f"Game ({gid[:id_width]}...)" if len(gid) > id_width else f"Game ({gid})"), gid
         if choice.isdigit() and 1 <= int(choice) <= len(PRESET_GAMES):
             return PRESET_GAMES[int(choice) - 1]
-        print(f"  [!] Invalid choice '{choice}'. Enter 1-{len(PRESET_GAMES)}, C{', or S' if allow_skip else ''}.")
+        print(f"  [!] Invalid choice '{choice}'. Enter 1-{len(PRESET_GAMES)}, C, or S.")
 
 def interactive_menu():
     load_config()
@@ -2099,7 +2078,7 @@ def interactive_menu():
         print("9. STOP Auto Rejoin Loop")
         print("10. Test Launch Selected Package Now")
         print("11. Send Manual Discord Webhook Test")
-        print("12. Sort / Tile Roblox Windows Now")
+        print("12. Save Top-Right Window Slots Now")
         print("0. Exit CLI")
         choice = prompt("\nSelect option: ").strip()
 
@@ -2117,7 +2096,7 @@ def interactive_menu():
                 else:
                     for idx, p in enumerate(roblox_pkgs, 1):
                         sel = "✓ SELECTED" if p in config.get('selected_packages', []) else "  [   ]"
-                        print(f"  {idx}. {p:<35} {sel}")
+                        print(f"  {idx}. {p:<22} {get_logged_in_name(p):<18} {sel}")
 
                 print("\nSelection Options:")
                 print("  - Enter numbers (e.g. 1,2) to ADD packages to your selection")
@@ -2204,10 +2183,14 @@ def interactive_menu():
                     for pkg in get_target_packages(config):
                         print(f"  ✓ {pkg:<30} -> {_resolve_package_game_name(pkg, config)}")
                 else:
-                    config['game_method'] = 'all'
-                    config['game_name'], config['game_id'] = pick_game("\nPreset Games (Applies to ALL packages):")
-                    save_config()
-                    print(f"\n[+] Active Game ID / Link Set for ALL packages: {config.get('game_name')} ({config.get('game_id')})")
+                    picked = pick_game("\nPreset Games (Applies to ALL packages):")
+                    if picked:
+                        config['game_method'] = 'all'
+                        config['game_name'], config['game_id'] = picked
+                        save_config()
+                        print(f"\n[+] Active Game ID / Link Set for ALL packages: {config.get('game_name')} ({config.get('game_id')})")
+                    else:
+                        print("\n[i] Cancelled. Game setting unchanged.")
 
                 again = prompt("\nConfigure another game/package now? (y/n, default n): ").strip().lower()
                 if again != 'y':
@@ -2234,8 +2217,8 @@ def interactive_menu():
             ask_int("Offline Wait seconds", 'offline_wait')
             ask_int("Max Retries", 'retry_count')
             print("Sequential Launch: 5 seconds between apps; no Ingame wait.")
-            ask_bool("Auto-sort Roblox windows into a grid after launch?", 'auto_sort')
-            ask_bool("Lock screen rotation to landscape?", 'lock_rotation')
+            ask_bool("Open each Roblox window in its own small top-right slot?", 'auto_sort')
+            ask_bool("Force landscape while clones run (restored when they stop)?", 'force_landscape')
             ask_int("Retry Batch Delay seconds", 'retry_delay')
             ask_int("Minimum Rejoin Cooldown seconds", 'rejoin_cooldown')
             ask_int("Per-App RAM Refresh seconds", 'app_ram_refresh_interval')
@@ -2326,9 +2309,10 @@ def interactive_menu():
             if not pkgs:
                 print("[!] Please select packages first.")
             else:
-                print(f"Sorting {len(pkgs)} window(s) into a grid (needs the games to be open)...")
-                for pkg, ok in sort_windows(pkgs).items():
+                print(f"Saving top-right slots for {len(pkgs)} window(s)...")
+                for pkg, ok in place_packages(pkgs).items():
                     print(f"  {'OK  ' if ok else 'FAIL'} {pkg}")
+                print("A window opens in its slot the next time its app starts; windows that are already open keep their position.")
             pause()
 
         elif choice == '0':
@@ -2350,6 +2334,8 @@ def main():
     args = parser.parse_args()
 
     load_config()
+    if config.get('rotation_backup') and not get_running_packages(get_target_packages(config)):
+        restore_rotation()  # a previous run was killed while forcing landscape
 
     if args.scan:
         show_status()
