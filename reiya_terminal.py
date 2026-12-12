@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.63-REI-REJOIN"
-BUILD_TIME = "2026-12-12 20:40:00 UTC"
+BUILD_VERSION = "v6.9.64-REI-REJOIN"
+BUILD_TIME = "2026-12-12 21:10:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -609,10 +609,17 @@ def window_slot_ok(package, packages, tolerance=4):
     """False only when the clone's actual on-screen window rect no longer matches the slot
     place_package() wrote for it -- the exact symptom of a rotation flip clamping the window
     to the wrong bounds mid-session. Unreadable/not-App-Cloner (e.g. com.roblox.client)
-    counts as ok so it's never mistaken for a misplaced window."""
+    counts as ok so it's never mistaken for a misplaced window. A window the user deliberately
+    MAXIMIZED (App Cloner's own window-chrome button) also counts as ok and is never corrected:
+    it's a wide/tall rect covering most of the screen, not the flip-clamped-to-wrong-bounds shape
+    the correction is for, and killing+relaunching it on every check cycle is what looked like
+    maximizing force-closing the app (observed live on cloud phone 2)."""
     actual = read_window_rect(package)
     if actual is None:
         return True
+    width, height = get_screen_size()
+    if actual[2] >= 0.75 * width and actual[3] >= 0.6 * height:
+        return True  # maximized (or close to it) -- leave it alone
     expected = package_slot(package, packages)
     return all(abs(a - e) <= tolerance for a, e in zip(actual, expected))
 
