@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.62-REI-REJOIN"
-BUILD_TIME = "2026-12-12 20:10:00 UTC"
+BUILD_VERSION = "v6.9.63-REI-REJOIN"
+BUILD_TIME = "2026-12-12 20:40:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -589,6 +589,42 @@ def place_packages(packages):
     """Write every package's slot. Returns {package: written_ok}."""
     return {pkg: place_package(pkg, packages) for pkg in packages}
 
+def read_window_rect(package):
+    """The clone's CURRENT floating-window rect, straight from its App Cloner prefs file.
+    This is what place_package() wrote before the last cold launch, UNLESS a rotation flip
+    clamped the window mid-session and overwrote it with the wrong bounds (see this file's
+    rotation notes). None if the package isn't an App Cloner floating clone, or the read
+    fails -- never treated as a mismatch, since there's nothing to compare."""
+    path = f"/data/data/{package}/shared_prefs/{package}_preferences.xml"
+    xml = run_cmd(f"su -c 'cat {path}'", timeout=5).stdout or ''
+    values = {}
+    for side in ('left', 'top', 'right', 'bottom'):
+        m = re.search(rf'app_cloner_current_window_{side}" value="(\d+)"', xml)
+        if not m:
+            return None
+        values[side] = int(m.group(1))
+    return (values['left'], values['top'], values['right'] - values['left'], values['bottom'] - values['top'])
+
+def window_slot_ok(package, packages, tolerance=4):
+    """False only when the clone's actual on-screen window rect no longer matches the slot
+    place_package() wrote for it -- the exact symptom of a rotation flip clamping the window
+    to the wrong bounds mid-session. Unreadable/not-App-Cloner (e.g. com.roblox.client)
+    counts as ok so it's never mistaken for a misplaced window."""
+    actual = read_window_rect(package)
+    if actual is None:
+        return True
+    expected = package_slot(package, packages)
+    return all(abs(a - e) <= tolerance for a, e in zip(actual, expected))
+
+def kill_single_pid(package, timeout=4):
+    """Stop the clone by killing its one process -- NEVER `am force-stop`, which on a
+    freeform clone window takes other apps (Termux included) down with it. True if a pid
+    was found and killed."""
+    pid = (run_cmd(f"su -c 'pidof {package}'", timeout=timeout).stdout or '').strip()
+    if pid:
+        run_cmd(f"su -c 'kill -9 {pid}'", timeout=timeout)
+    return bool(pid)
+
 _private_share_urls = {}  # (package, share code) -> (monotonic expiry, resolved URLs)
 
 
@@ -1088,9 +1124,7 @@ def auto_login_accounts(path, packages, cfg):
         if not uid:
             results.append({'package': pkg, 'ok': False, 'detail': 'dead cookie'})
             continue
-        pid = (run_cmd(f"su -c 'pidof {pkg}'", timeout=4).stdout or '').strip()
-        if pid:
-            run_cmd(f"su -c 'kill -9 {pid}'", timeout=4)  # single-process stop, never am force-stop (see CLAUDE.md)
+        if kill_single_pid(pkg):
             time.sleep(2)
         if not inject_roblox_cookie(pkg, account['cookie']):
             detail = 'open it once first, then retry' if not webview_store_exists(pkg) else 'could not write cookie'
@@ -2116,7 +2150,7 @@ class TerminalRejoinLoop:
         # attempts: launches since last healthy; next: earliest next rejoin;
         # missed: consecutive checks with no live window; log_at: last log scan;
         # state: last Roblox log state; relinks: game links re-sent since the last healthy state
-        state = {pkg: {'attempts': 0, 'next': 0.0, 'missed': 0, 'log_at': 0.0, 'state': 'loading', 'relinks': 0} for pkg in packages}
+        state = {pkg: {'attempts': 0, 'next': 0.0, 'missed': 0, 'log_at': 0.0, 'state': 'loading', 'relinks': 0, 'slot_bad': False} for pkg in packages}
         last_window_check = 0.0
         next_launch_at = 0.0  # monotonic deadline shared by all initial/rejoin dispatches
         def launch(pkg, reason, prefer='component', cold=False):
@@ -2221,20 +2255,33 @@ class TerminalRejoinLoop:
                         settled = now - self.last_launch.get(pkg, 0) >= grace
                         gone = windows is not None and pkg in running and settled and pkg not in windows
                         st['missed'] = st['missed'] + 1 if gone else 0
+                        # A rotation flip can clamp the floating window to the wrong bounds
+                        # moments into a cold process's life even with hold_landscape() running
+                        # (observed to still happen occasionally). Catch that here instead of
+                        # leaving the window stuck wrong until the user notices and relaunches
+                        # it by hand -- retry_ready()'s existing attempts/cooldown/retry-delay
+                        # machinery below throttles how often this can fire, same as every
+                        # other rejoin reason, so this can't spin into a tight restart loop.
+                        st['slot_bad'] = bool(auto_sort and settled and not gone
+                                              and pkg in running and not window_slot_ok(pkg, packages))
 
                 for pkg in packages:
                     if stop_event.is_set():
                         break
                     st = state[pkg]
                     window_closed = pkg in running and st['missed'] >= 2
+                    slot_bad = pkg in running and not window_closed and st['slot_bad']
 
-                    if pkg not in running or window_closed:
-                        reason = 'Window closed' if window_closed else 'Process not running'
+                    if pkg not in running or window_closed or slot_bad:
+                        reason = 'Window closed' if window_closed else ('Misplaced window; re-sorting' if slot_bad else 'Process not running')
                         if retry_ready(pkg, now, reason):
                             self.set_status(pkg, 'Rejoining', attempts=st['attempts'] + 1)
+                            if slot_bad:
+                                kill_single_pid(pkg)  # must actually stop it first: place_package() only takes effect on the NEXT cold start
+                                time.sleep(2)
                             if auto_clear:  # user opted in: wipes app data, which also stops the app
                                 clear_app_cache(pkg)
-                            launch(pkg, f"Rejoin attempt {st['attempts'] + 1}/{retry_limit} ({reason})", cold=pkg not in running)
+                            launch(pkg, f"Rejoin attempt {st['attempts'] + 1}/{retry_limit} ({reason})", cold=(pkg not in running or slot_bad))
                         continue
 
                     # Process and window are alive.
