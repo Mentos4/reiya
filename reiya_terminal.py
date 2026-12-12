@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.66-REI-REJOIN"
-BUILD_TIME = "2026-12-12 21:45:00 UTC"
+BUILD_VERSION = "v6.9.67-REI-REJOIN"
+BUILD_TIME = "2026-12-12 22:00:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -2711,6 +2711,14 @@ def interactive_menu():
             print("\n--- [ AUTO-LOGIN ACCOUNTS FROM COOKIE FILE ] ---")
             print("File format: blocks of '<Label>_Place_ID = <id>' (label optional) then 'Account_ID = <.ROBLOSECURITY cookie>'.")
             path = None
+            if shutil.which('termux-storage-get') is None and shutil.which('pkg'):
+                # This script is always freshly downloaded on every run, even when the
+                # launcher script (start_reiya_visible.sh) that started it is an old cached
+                # copy that predates this dependency -- installing it here too means an old
+                # launcher doesn't leave someone stuck without it.
+                print("Termux:API's CLI package isn't installed; installing it now...")
+                subprocess.run(['pkg', 'install', '-y', 'termux-api'],
+                               env={**os.environ, 'DEBIAN_FRONTEND': 'noninteractive'}, timeout=120)
             if shutil.which('termux-storage-get'):
                 print("Opening the file picker -- check your screen and pick the file...")
                 picked = browse_for_cookie_file()
