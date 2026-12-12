@@ -41,6 +41,12 @@ Process down→ Rejoining   (force-stop then relaunch)
 
 ## Changelog
 
+### 2026-12-12 — v6.9.53 status detection fix
+- Fixed permanent "Unknown": a teleport logs `Client:Disconnect` for the old connection right after the new one is accepted, which was misread as leaving the game. Now replayed in order and ignored within 10s of a join.
+- New log states: `joining` (shown as Launching "Joining the game server"), `disconnected` (kick/error, or a leave with 15s of silence, shown as Rejoining). "Unknown" no longer shown while Roblox loads (now Launching "Loading Roblox").
+- One grep per scan instead of seven (less CPU on loaded phones).
+- Home Page still re-sends the Option 3 game link; verified live on Hub(3): window closed -> relaunch -> Launching -> Joining -> Ingame.
+
 ### 2026-08-13 — Session 1
 - Renamed all labels to REI REJOIN
 - Removed AUTO BYPASS and AUTO CHANGE ACCOUNT settings

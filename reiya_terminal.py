@@ -36,8 +36,8 @@ import base64
 import copy
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.52-REI-REJOIN"
-BUILD_TIME = "2026-12-12 02:04:24 UTC"
+BUILD_VERSION = "v6.9.53-REI-REJOIN"
+BUILD_TIME = "2026-12-12 02:11:33 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -866,14 +866,12 @@ def clear_app_cache_only(package):
 
 
 _DISCONNECT_RE = r'error code: ?(288|277)|disconnected from the experience|disconnectreason'
-_JOIN_RE = r'Connection accepted'
-_LEAVE_RE = (r'NetworkClient\] Client:Disconnect|Disconnection Notification|'
-             r'SingleSurfaceApp\] leaveUGCGame|JNIAppBridge\] nativeAppBridgeV2LeaveGame:')
-_LOGIN_RE = (r'SingleSurfaceApp\] (userDidLogin|setStage: \(stage:LuaApp\)|'
-             r'returnToLuaApp: \(stage:LuaApp\))')
-_JOIN_START_RE = r'SingleSurfaceApp\] setStage: \(stage:UGCGame\)'
-_STAGE_RE = r'SingleSurfaceApp\] setStage:'
+_EVENT_RE = (_DISCONNECT_RE + r'|SingleSurfaceApp\] (setStage: |userDidLogin|returnToLuaApp: |leaveUGCGame)|'
+             r'Connection accepted|NetworkClient\] Client:Disconnect|Disconnection Notification|'
+             r'JNIAppBridge\] nativeAppBridgeV2LeaveGame:')
 LOG_SETTLE_SECONDS = 3  # quiet time after the home surface reloads before we trust it
+TELEPORT_TEARDOWN_SECONDS = 10  # Client:Disconnect this soon after a join is the old connection closing
+LEAVE_QUIET_SECONDS = 15  # a leave with nothing after it for this long is a real disconnect
 _roblox_home_observations = {}  # package -> (file/event signature, monotonic first seen)
 
 def _log_seconds(raw):
@@ -881,54 +879,87 @@ def _log_seconds(raw):
     m = re.search(r'Z,(\d+(?:\.\d+)?),', raw or '')
     return float(m.group(1)) if m else None
 
+def _classify_log_events(events, tail_t):
+    """Walk Roblox log events in order and return (state, last_event_time).
+
+    States: 'home' (LuaApp surface), 'ingame' (server connection accepted after
+    the game stage started), 'joining' (game stage started, no connection yet),
+    'disconnected' (error screen / kicked) or 'loading' (app starting, no signal).
+    `events` are raw log lines; `tail_t` is the timestamp of the log's last line.
+    A teleport logs Client:Disconnect for the OLD connection right after the new
+    one is accepted, so a soft disconnect within TELEPORT_TEARDOWN_SECONDS of a
+    join is teardown, not a leave. A real leave with nothing after it for
+    LEAVE_QUIET_SECONDS counts as disconnected.
+    """
+    state, last_t, join_t = 'loading', None, None
+    pending_leave = None  # time of a soft/hard leave that nothing has superseded
+    for line in events:
+        t = _log_seconds(line)
+        if re.search(_DISCONNECT_RE, line, re.IGNORECASE):
+            state, pending_leave = 'disconnected', None
+        elif re.search(r'setStage: \(stage:(\w+)\)', line):
+            stage = re.search(r'setStage: \(stage:(\w+)\)', line).group(1)
+            pending_leave = None
+            state = {'LuaApp': 'home', 'UGCGame': 'joining'}.get(stage, 'loading')
+            join_t = None
+        elif re.search(r'userDidLogin|returnToLuaApp: \(stage:LuaApp\)', line):
+            state, pending_leave = 'home', None
+        elif 'Connection accepted' in line:
+            state, pending_leave, join_t = 'ingame', None, t
+        elif re.search(r'Client:Disconnect', line):
+            if state == 'ingame' and t is not None and join_t is not None and t - join_t < TELEPORT_TEARDOWN_SECONDS:
+                continue  # old connection torn down after a teleport
+            if state in ('ingame', 'joining'):
+                pending_leave = t if t is not None else tail_t
+        elif re.search(r'Disconnection Notification|leaveUGCGame|nativeAppBridgeV2LeaveGame', line):
+            if state in ('ingame', 'joining'):
+                pending_leave = t if t is not None else tail_t
+        else:
+            continue
+        last_t = t if t is not None else last_t
+    if pending_leave is not None and state in ('ingame', 'joining'):
+        if tail_t is not None and tail_t - pending_leave >= LEAVE_QUIET_SECONDS:
+            return 'disconnected', pending_leave
+        return 'loading', pending_leave  # leaving; wait to see whether it returns Home or rejoins
+    return state, last_t
+
 def get_roblox_log_state(package):
     """Classify the current Roblox session from its newest Player log.
 
-    Compare line order in one file: a later LuaApp return overrides an old
-    connection/disconnect, and a later UGCGame start invalidates old Home.
-    Join telemetry alone is not proof of a server connection. Home requires
-    an explicit home-surface signal, stable for three seconds; repeated
-    observations also settle quiet logs without relying on the device clock.
-    Missing/unreadable/incomplete probes return None, never Home.
+    One grep pulls the recent session events (stage changes, connection,
+    leave/disconnect markers) and `_classify_log_events` replays them in order,
+    so a later LuaApp return overrides an old connection and a later UGCGame
+    start invalidates old Home. Home must be stable for LOG_SETTLE_SECONDS.
+    Returns 'home' | 'ingame' | 'joining' | 'disconnected' | 'loading', or None
+    when the log is missing/unreadable (None never triggers a rejoin).
     """
     if not valid_pkg(package):
         return None
     script = (
         f'F={_newest_logs_sh(package)}; [ -n "$F" ] && [ -r "$F" ] || exit 3; '
         'printf "F=%s\\n" "$F"; '
-        f"echo D=$(grep -a -n -i -E '{_DISCONNECT_RE}' \"$F\" | tail -n 1 | cut -c1-90); "
-        f"echo J=$(grep -a -n -E '{_JOIN_RE}' \"$F\" | tail -n 1 | cut -c1-90); "
-        f"echo L=$(grep -a -n -E '{_LEAVE_RE}' \"$F\" | tail -n 1 | cut -c1-90); "
-        f"echo T=$(tail -n 1 \"$F\" | cut -c1-70); "
-        f"echo K=$(grep -a -n -E '{_LOGIN_RE}' \"$F\" | tail -n 1 | cut -c1-90); "
-        f"echo A=$(grep -a -n -E '{_JOIN_START_RE}' \"$F\" | tail -n 1 | cut -c1-90); "
-        f"echo S=$(grep -a -n -E '{_STAGE_RE}' \"$F\" | tail -n 1 | cut -c1-90)"
+        'printf "T=%s\\n" "$(tail -n 1 "$F" | cut -c1-70)"; '
+        f"grep -a -i -E '{_EVENT_RE}' \"$F\" | tail -n 60 | cut -c1-110 | sed 's/^/E=/'; true"
     )
-    res = run_cmd(f"su -c {shlex.quote(script)}", timeout=6)
-    found = dict(re.findall(r'^([FDJLTKAS])=([^\r\n]*)', res.stdout or '', re.MULTILINE))
-    if res.returncode != 0 or not all(k in found for k in 'FDJLTKAS') or not found['F']:
+    res = run_cmd(f"su -c {shlex.quote(script)}", timeout=8)
+    out = res.stdout or ''
+    m_f, m_t = re.search(r'^F=([^\r\n]+)', out, re.MULTILINE), re.search(r'^T=([^\r\n]*)', out, re.MULTILINE)
+    if res.returncode != 0 or not m_f or not m_t:
         _roblox_home_observations.pop(package, None)
         return None
-    disconnect_line, join_line, leave_line, home_line, attempt_line, stage_line = (
-        int((re.match(r'(\d+):', found.get(k, '')) or [0, 0])[1]) for k in 'DJLKAS')
-    # Old network teardown may log Client:Disconnect AFTER LuaApp is already
-    # visible. It invalidates an old connection, not an explicit return Home.
-    if home_line and home_line >= max(join_line, disconnect_line, attempt_line, stage_line):
-        signature = (found['F'], found['K'], found['L'])
+    events = re.findall(r'^E=([^\r\n]*)', out, re.MULTILINE)
+    tail_t = _log_seconds(m_t.group(1))
+    state, event_t = _classify_log_events(events, tail_t)
+    if state == 'home':
+        signature = (m_f.group(1), event_t, len(events))
         now = time.monotonic()
         previous = _roblox_home_observations.get(package)
         first_seen = previous[1] if previous and previous[0] == signature else now
         _roblox_home_observations[package] = (signature, first_seen)
-        event_t = _log_seconds(found['L'] if leave_line > home_line else found['K'])
-        tail_t = _log_seconds(found['T'])
         log_settled = event_t is not None and tail_t is not None and tail_t - event_t >= LOG_SETTLE_SECONDS
         return 'home' if log_settled or now - first_seen >= LOG_SETTLE_SECONDS else 'loading'
     _roblox_home_observations.pop(package, None)
-    if disconnect_line and disconnect_line >= max(join_line, home_line, attempt_line, stage_line):
-        return 'disconnected'
-    if join_line and join_line > max(leave_line, home_line, attempt_line, stage_line):
-        return 'ingame'
-    return 'loading'
+    return state
 
 def launch_packages_in_order(packages, cfg, stop_event=None):
     """Manual launch queue: wait five seconds between dispatches, not for Ingame."""
@@ -1944,8 +1975,12 @@ class TerminalRejoinLoop:
                             self.set_status(pkg, 'Home Page', attempts=0, last_result='On Roblox home page')
                         elif st['state'] == 'ingame':
                             self.set_status(pkg, 'Ingame', attempts=0, last_result='Game join confirmed by log')
+                        elif st['state'] == 'joining':
+                            self.set_status(pkg, 'Launching', attempts=0, last_result='Joining the game server')
+                        elif st['state'] == 'disconnected':
+                            self.set_status(pkg, 'Rejoining', attempts=st['attempts'], last_result='Disconnected; rejoining')
                         else:
-                            self.set_status(pkg, 'Unknown', attempts=st['attempts'], last_result='Waiting for game state')
+                            self.set_status(pkg, 'Launching', attempts=st['attempts'], last_result='Loading Roblox')
             except Exception as e:
                 self.log(f"[!] Rejoin cycle error (continuing): {e}")
 
