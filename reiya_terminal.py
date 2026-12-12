@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.64-REI-REJOIN"
-BUILD_TIME = "2026-12-12 21:10:00 UTC"
+BUILD_VERSION = "v6.9.65-REI-REJOIN"
+BUILD_TIME = "2026-12-12 21:30:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -2213,21 +2213,26 @@ class TerminalRejoinLoop:
                 return False
             return True
 
-        # Monitor existing sessions without sending another game link. A failed
-        # process probe is unknown, never proof that every selected app is closed.
+        # Every Option 8 start is a fresh start (explicit user request): an already-running
+        # package from before Termux was closed/reopened gets killed and cold-launched again,
+        # never just monitored as-is -- that's the only way to guarantee its window gets
+        # re-sorted and it rejoins clean. A failed process probe is unknown, never proof that
+        # every selected app is closed, so it's deferred rather than guessed at.
         already_running = get_running_packages(packages)
         for i, pkg in enumerate(packages):
             if stop_event.is_set():
                 break
             self.last_launch.pop(pkg, None)
-            if already_running is None or pkg in already_running:
+            if already_running is None:
                 state[pkg]['observed_at'] = time.time()
-                self.set_status(pkg, 'Unknown', last_result='Monitoring existing session' if already_running is not None
-                                else 'Process probe unavailable; launch deferred')
+                self.set_status(pkg, 'Unknown', last_result='Process probe unavailable; launch deferred')
                 continue
+            if pkg in already_running:
+                kill_single_pid(pkg)  # never am force-stop (see CLAUDE.md)
+                time.sleep(2)
             dispatched = launch(pkg, 'Initial launch', cold=True)
             remaining = packages[i + 1:]
-            if dispatched and any(p not in already_running for p in remaining):
+            if dispatched and remaining:
                 if stop_event.wait(max(0.0, next_launch_at - time.monotonic())):
                     break
 
