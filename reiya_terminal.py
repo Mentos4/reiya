@@ -34,10 +34,11 @@ import urllib.parse
 import select
 import base64
 import copy
+import sqlite3
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.53-REI-REJOIN"
-BUILD_TIME = "2026-12-12 02:11:33 UTC"
+BUILD_VERSION = "v6.9.54-REI-REJOIN"
+BUILD_TIME = "2026-12-12 03:05:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -95,6 +96,11 @@ DEFAULT_CONFIG = {
     # relaunched. 0 = rejoin on the first Unknown reading (Home Rejoin turns it off).
     'unknown_stall_seconds': 0,
     'dashboard_width': 40,  # live dashboard table width in columns; user-tunable via Option 6.4
+    # Option 13 account-import file. Termux's own home dir needs no storage permission at
+    # all; /storage/emulated/0 does, and only works after `termux-setup-storage` has been
+    # run once (it needs the ~/storage/shared symlink — scoped storage blocks a bare path
+    # read even with the permission granted).
+    'login_cookies_path': os.path.join(os.path.expanduser('~'), 'login_cookies.txt'),
 }
 
 # Global config state
@@ -737,6 +743,24 @@ def _newest_logs_sh(package, count=1):
                      f"/sdcard/Android/data/{package}/files/appData/logs", f"/sdcard/Android/data/{package}/files/logs"))
     return f'$(ls -t $(for d in {dirs}; do ls -d $d/*.log 2>/dev/null; done) 2>/dev/null | head -n {count})'
 
+def _curl_get(url, headers=None, timeout=10):
+    """GET an HTTPS URL via the OS's own /system/bin/curl, not Python's urllib.
+
+    On some cloud-phone Termux installs the bundled _ssl native module can't load
+    (`dlopen failed: cannot locate symbol "X509_STORE_get1_objects"` — a Termux
+    package/libssl version mismatch), silently breaking every urllib HTTPS call
+    while the system's own curl (OpenSSL 3.x) still works fine. Route all
+    account-lookup/validation HTTPS calls through this instead of urllib.
+    LD_LIBRARY_PATH= clears Termux's own lib path before the call: left set, the
+    system curl binary resolves against Termux's bundled (incompatible) libssl
+    instead of the system one and fails with "cannot locate symbol
+    SSL_get_ex_new_index" — a second, different cause of the same broken-HTTPS
+    symptom, hit only when curl is launched from inside a Termux process."""
+    hdr_args = ' '.join(f"-H {shlex.quote(f'{k}: {v}')}" for k, v in (headers or {}).items())
+    cmd = f"LD_LIBRARY_PATH= /system/bin/curl -s --max-time {int(timeout)} {hdr_args} {shlex.quote(str(url))}"
+    res = run_cmd(cmd, timeout=timeout + 3)
+    return res.stdout if res.returncode == 0 else ''
+
 def _extract_roblox_identity(text):
     """Read a Roblox username or user ID from logs, preferences, or JSON data (from commit f55b982)."""
     if not text:
@@ -806,12 +830,8 @@ def get_roblox_username(package):
 
     if user_id:
         try:
-            req = urllib.request.Request(
-                f'https://users.roblox.com/v1/users/{urllib.parse.quote(user_id)}',
-                headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'},
-            )
-            with urllib.request.urlopen(req, timeout=5) as response:
-                api_name = str(json.loads(response.read().decode('utf-8')).get('name') or '').strip()
+            body = _curl_get(f'https://users.roblox.com/v1/users/{urllib.parse.quote(user_id)}')
+            api_name = str(json.loads(body).get('name') or '').strip() if body else ''
             if api_name:
                 _roblox_username_cache[package] = (api_name, now)
                 return api_name
@@ -825,6 +845,230 @@ def get_logged_in_name(package, cfg=None):
     """Custom name, else the detected logged-in Roblox username, else '-' (never a guessed alias)."""
     return ((cfg or config).get('package_account_names', {}).get(package)
             or get_roblox_username(package) or '-')
+
+# ==============================================================================
+# COOKIE ACCOUNT IMPORT (Option 13) — one-time, per-clone, from a local text file
+# ==============================================================================
+# A clone's native Roblox login is NOT the same as a browser's: dropping a
+# .ROBLOSECURITY cookie into its embedded WebView cookie store gets it as far as
+# `userDidLogin`, but Roblox then gates every real account API call behind its
+# own "new device" verification (repeated HTTP 401s on users.roblox.com) until a
+# human clears it once for that account, from that clone's own Sign-In screen
+# (password or "Email Me a One-Time Code" — this script never submits either).
+# After that one-time check, the SAME cookie logs in cleanly with no prompt.
+# Verified live: nokaB stuck in a 401 loop pre-verification; after the user
+# cleared it, a fresh cold launch with the same cookie went straight to Home
+# and joined a real game server, no further input needed.
+
+def _webview_cookies_path(package):
+    return f"/data/data/{package}/app_webview/Default/Cookies"
+
+def _read_webview_cookies_db(package):
+    """Base64-round-trip the clone's WebView Cookies SQLite file to a local temp
+    path Python's sqlite3 can open directly (it lives under another app's UID,
+    unreadable to this process without going through root). Returns the local
+    path, or '' if the clone has never run (no cookie store exists yet)."""
+    b64 = run_cmd(f"su -c 'base64 {_webview_cookies_path(package)} 2>/dev/null'", timeout=6).stdout or ''
+    b64 = ''.join(b64.split())
+    if not b64:
+        return ''
+    tmp_path = os.path.join(os.path.dirname(CONFIG_FILE), f'.cookies_{package}.db')
+    try:
+        with open(tmp_path, 'wb') as f:
+            f.write(base64.b64decode(b64))
+    except Exception:
+        return ''
+    return tmp_path
+
+def _write_webview_cookies_db(package, local_path):
+    """Copy a locally-edited Cookies db back over the clone's own, preserving its
+    original owner/permissions. Only effective while the clone's process is
+    stopped — a running app holds this file open (WAL) and never re-reads an
+    externally overwritten copy; forcing it anyway was observed to hang the app
+    indefinitely on its splash screen with no crash and no new log line."""
+    try:
+        with open(local_path, 'rb') as f:
+            payload = base64.b64encode(f.read()).decode('ascii')
+    except OSError:
+        return False
+    path = _webview_cookies_path(package)
+    owner = (run_cmd(f"su -c 'stat -c %U:%G {path}'", timeout=4).stdout or '').strip() or None
+    script = f"rm -f {path}-journal; echo {payload} | base64 -d > {path}"
+    if owner:
+        script += f"; chown {owner} {path}; chmod 660 {path}"
+    return run_cmd(f"su -c {shlex.quote(script)}", timeout=8).returncode == 0
+
+def has_roblox_cookie(package):
+    """True if the clone's WebView cookie store already holds a .ROBLOSECURITY
+    cookie — i.e. it has been logged in before (by this feature or manually)."""
+    local_path = _read_webview_cookies_db(package)
+    if not local_path:
+        return False
+    try:
+        conn = sqlite3.connect(local_path)
+        found = conn.execute(
+            "SELECT 1 FROM cookies WHERE host_key='.roblox.com' AND name='.ROBLOSECURITY' LIMIT 1"
+        ).fetchone() is not None
+        conn.close()
+        return found
+    except sqlite3.Error:
+        return False
+    finally:
+        for suffix in ('', '-journal'):
+            try:
+                os.remove(local_path + suffix)
+            except OSError:
+                pass
+
+def inject_roblox_cookie(package, cookie):
+    """Write `cookie` into the clone's WebView cookie store as .ROBLOSECURITY, so
+    its own login flow picks up the session instead of showing Create Account /
+    Sign In. Caller must ensure the clone's process is stopped first (cold-start
+    only — see _write_webview_cookies_db). False if the clone has never run yet
+    (its cookie store doesn't exist for Chromium to recreate with our row)."""
+    if not valid_pkg(package):
+        return False
+    local_path = _read_webview_cookies_db(package)
+    if not local_path:
+        return False
+    try:
+        conn = sqlite3.connect(local_path)
+        now = int((time.time() + 11644473600) * 1_000_000)  # Chromium epoch: microseconds since 1601-01-01
+        expires = now + 365 * 24 * 3600 * 1_000_000
+        conn.execute("DELETE FROM cookies WHERE host_key='.roblox.com' AND name='.ROBLOSECURITY'")
+        conn.execute(
+            "INSERT INTO cookies (creation_utc, host_key, top_frame_site_key, name, value, encrypted_value, "
+            "path, expires_utc, is_secure, is_httponly, last_access_utc, has_expires, is_persistent, priority, "
+            "samesite, source_scheme, source_port, last_update_utc, source_type, has_cross_site_ancestor) "
+            "VALUES (?, '.roblox.com', '', '.ROBLOSECURITY', ?, X'', '/', ?, 1, 1, ?, 1, 1, 1, -1, 2, 443, ?, 0, 0)",
+            (now, cookie, expires, now, now))
+        conn.commit()
+        conn.close()
+        return _write_webview_cookies_db(package, local_path)
+    except sqlite3.Error:
+        return False
+    finally:
+        for suffix in ('', '-journal'):
+            try:
+                os.remove(local_path + suffix)
+            except OSError:
+                pass
+
+def validate_roblox_cookie(cookie):
+    """(user_id, username) for a live .ROBLOSECURITY cookie, or (None, None) if the
+    cookie is dead, revoked, or Roblox's API is unreachable."""
+    body = _curl_get('https://users.roblox.com/v1/users/authenticated',
+                      headers={'Cookie': f'.ROBLOSECURITY={cookie}'})
+    try:
+        data = json.loads(body)
+        uid, uname = data.get('id'), data.get('name')
+        if uid and uname:
+            return str(uid), str(uname)
+    except (ValueError, AttributeError):
+        pass
+    return None, None
+
+def _login_stuck_on_verification(package):
+    """True if the clone's newest Player log shows Roblox's new-device auth gate
+    (repeated HTTP 401s right after userDidLogin) rather than a cleared session.
+    Nothing in this script can satisfy that gate; only a human tapping through
+    that clone's own Sign-In screen once (password or emailed code) can."""
+    script = f'F={_newest_logs_sh(package)}; [ -n "$F" ] && grep -ac "status:401" "$F" || echo 0'
+    out = (run_cmd(f"su -c {shlex.quote(script)}", timeout=5).stdout or '0').strip().splitlines()
+    try:
+        return int(out[-1] or 0) >= 2
+    except ValueError:
+        return False
+
+def parse_login_cookies_file(path):
+    """Parse '<Label>_Place_ID = <id>' then 'Account_ID = <cookie>' pairs (blank-
+    line separated blocks, order-tolerant) into [{'label', 'place_id', 'cookie'}, ...].
+    A block missing either half is dropped rather than guessed at."""
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+    except OSError:
+        return []
+    accounts = []
+    label = place_id = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_place = re.match(r'(.+?)_Place_ID\s*=\s*(\S+)', line, re.IGNORECASE)
+        m_acct = re.match(r'Account_ID\s*=\s*(.+)', line, re.IGNORECASE)
+        if m_place:
+            label, place_id = m_place.group(1).strip(), m_place.group(2).strip()
+        elif m_acct and place_id:
+            accounts.append({'label': label or 'Game', 'place_id': place_id, 'cookie': m_acct.group(1).strip()})
+            label = place_id = None
+    return accounts
+
+def auto_login_accounts(path, packages, cfg):
+    """For each package not already holding a stored login, claim the next unused
+    account from `path`, validate its cookie, stop the clone (single-process
+    kill, never am force-stop — see CLAUDE.md), inject the cookie, cold-launch,
+    and check whether it cleared Roblox's verification gate. On success, auto-
+    selects the package (Option 2) and assigns its paired place ID (Option 3),
+    then sends the game link immediately. Returns one result dict per package."""
+    accounts = parse_login_cookies_file(path)
+    if not accounts:
+        return [{'package': None, 'ok': False, 'detail': f"No '<Label>_Place_ID' / 'Account_ID' pairs found in {path}"}]
+
+    results = []
+    used = set()
+    for pkg in packages:
+        if has_roblox_cookie(pkg):
+            results.append({'package': pkg, 'ok': None, 'detail': 'Already has a stored login; left untouched'})
+            continue
+        idx, account = next(((i, a) for i, a in enumerate(accounts) if i not in used), (None, None))
+        if account is None:
+            results.append({'package': pkg, 'ok': False, 'detail': 'No spare account left in the file'})
+            continue
+        used.add(idx)
+        uid, uname = validate_roblox_cookie(account['cookie'])
+        if not uid:
+            results.append({'package': pkg, 'ok': False, 'detail': f"{account['label']}: cookie is dead or unreachable"})
+            continue
+        def _stop(pkg=pkg):
+            pid = (run_cmd(f"su -c 'pidof {pkg}'", timeout=4).stdout or '').strip()
+            if pid:
+                run_cmd(f"su -c 'kill -9 {pid}'", timeout=4)  # single-process stop, never am force-stop (see CLAUDE.md)
+                time.sleep(2)
+        _stop()
+        if not inject_roblox_cookie(pkg, account['cookie']):
+            # Killing a clone mid-session can leave Chromium's WAL rolled back with no
+            # Cookies file at all (observed live). One blank cold start lets it recreate
+            # its own store, then retry once before giving up.
+            run_cmd(f"su -c 'am start -n {pkg}/com.roblox.client.ActivityNativeMain -f 0x10000000'", timeout=6)
+            time.sleep(8)
+            _stop()
+            if not inject_roblox_cookie(pkg, account['cookie']):
+                results.append({'package': pkg, 'ok': False,
+                                 'detail': f"{uname}: could not write the cookie (its WebView storage is missing/unreadable even after a fresh cold start)"})
+                continue
+        # A cold start must deliver the join link itself, like every other cold
+        # launch in this script (launch() in _loop, launch_packages_in_order):
+        # a generic `am start` first and a second launch_game() afterward drops
+        # the deep link (the component isn't ready for a second intent yet) and
+        # leaves the clone sitting on Home with no game joined — observed live.
+        launch_game(pkg, account['place_id'])
+        time.sleep(12)
+        if _login_stuck_on_verification(pkg):
+            results.append({'package': pkg, 'ok': False,
+                             'detail': f"{uname}: Roblox is asking for one-time identity verification on-screen in {pkg} — clear it there once (password or emailed code), then run this option again"})
+            continue
+        cfg.setdefault('selected_packages', [])
+        if pkg not in cfg['selected_packages']:
+            cfg['selected_packages'].append(pkg)
+        cfg['package_account_names'][pkg] = uname
+        cfg['game_method'] = 'each'
+        cfg['package_games'][pkg] = account['place_id']
+        cfg['package_game_names'][pkg] = account['label']
+        results.append({'package': pkg, 'ok': True,
+                         'detail': f"Logged in as {uname}; selected and joining {account['label']} ({account['place_id']})"})
+    save_config()
+    return results
 
 def get_package_username(package, cfg, idx):
     """Resolve active Roblox username for package using commit f55b982 logic."""
@@ -2114,6 +2358,7 @@ def interactive_menu():
         print("10. Test Launch Selected Package Now")
         print("11. Send Manual Discord Webhook Test")
         print("12. Save Top-Right Window Slots Now")
+        print("13. Auto-Login Accounts From Cookie File (sets Option 2 + 3 automatically)")
         print("0. Exit CLI")
         choice = prompt("\nSelect option: ").strip()
 
@@ -2348,6 +2593,28 @@ def interactive_menu():
                 for pkg, ok in place_packages(pkgs).items():
                     print(f"  {'OK  ' if ok else 'FAIL'} {pkg}")
                 print("A window opens in its slot the next time its app starts; windows that are already open keep their position.")
+            pause()
+
+        elif choice == '13':
+            print("\n--- [ AUTO-LOGIN ACCOUNTS FROM COOKIE FILE ] ---")
+            print("File format: blocks of '<Label>_Place_ID = <id>' then 'Account_ID = <.ROBLOSECURITY cookie>'.")
+            print("If the file is on the SD card, Termux can't read it directly: run 'termux-setup-storage' once,")
+            print("then 'cp ~/storage/shared/login_cookies.txt ~/' to copy it into Termux's own home directory.")
+            cur_path = config.get('login_cookies_path', DEFAULT_CONFIG['login_cookies_path'])
+            new_path = prompt(f"Cookie file path [{cur_path}]: ").strip()
+            if new_path:
+                config['login_cookies_path'] = new_path
+                save_config()
+            path = config.get('login_cookies_path', cur_path)
+            pkgs = get_target_packages(config) or get_roblox_packages()
+            if not pkgs:
+                print("[!] No Roblox packages detected. Run Option 2 first.")
+            else:
+                print(f"\nChecking {len(pkgs)} package(s) against {path} ...")
+                for r in auto_login_accounts(path, pkgs, config):
+                    tag = 'OK  ' if r['ok'] else ('SKIP' if r['ok'] is None else 'FAIL')
+                    print(f"  {tag} {r['package'] or '(file)':<22} {r['detail']}")
+                print("\nAny package that logged in is now selected (Option 2) with its place ID assigned (Option 3) — Option 8 needs no further setup for it.")
             pause()
 
         elif choice == '0':

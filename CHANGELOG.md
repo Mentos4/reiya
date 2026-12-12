@@ -41,6 +41,12 @@ Process down→ Rejoining   (force-stop then relaunch)
 
 ## Changelog
 
+### 2026-12-12 — v6.9.54 cookie-based account auto-login (Option 13)
+- New Option 13: reads a text file (`<Label>_Place_ID = <id>` / `Account_ID = <.ROBLOSECURITY cookie>` pairs), and for every package that isn't already logged in, validates its paired cookie against Roblox's own API, stops the clone, injects the cookie into its WebView cookie store, cold-launches it straight into the paired place ID, and — if it clears Roblox's one-time "new device" verification — auto-selects the package (Option 2) and assigns its place ID (Option 3), so Option 8 needs no further setup for it.
+- Verified live end-to-end on Hub(3): cookie injected -> userDidLogin -> (first time) stuck in a 401 loop behind Roblox's new-device gate, pre-filled Sign-In screen -> user cleared it once -> same cookie on the next cold start -> clean login, no prompt -> real game server joined (`Connection accepted`, `UGCGame` stage) within 10 seconds.
+- Fixed a real, pre-existing bug found along the way: Option 2's username column showed `-` for a genuinely logged-in account because the userId->username API lookup used `urllib`, whose `_ssl` module can't load on this phone's Termux build; switched to the system's own `/system/bin/curl` (with `LD_LIBRARY_PATH=` cleared, or curl itself fails the same way for a second, unrelated reason).
+- Default cookie-file path is Termux's own home dir (`~/login_cookies.txt`); `/storage/emulated/0/...` needs `termux-setup-storage` run once first.
+
 ### 2026-12-12 — v6.9.53 status detection fix
 - Fixed permanent "Unknown": a teleport logs `Client:Disconnect` for the old connection right after the new one is accepted, which was misread as leaving the game. Now replayed in order and ignored within 10s of a join.
 - New log states: `joining` (shown as Launching "Joining the game server"), `disconnected` (kick/error, or a leave with 15s of silence, shown as Rejoining). "Unknown" no longer shown while Roblox loads (now Launching "Loading Roblox").
