@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.61-REI-REJOIN"
-BUILD_TIME = "2026-12-12 19:50:00 UTC"
+BUILD_VERSION = "v6.9.62-REI-REJOIN"
+BUILD_TIME = "2026-12-12 20:10:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -910,6 +910,13 @@ def _write_webview_cookies_db(package, local_path):
         script += f"; chown {owner} {path}; chmod 660 {path}"
     return run_cmd(f"su -c {shlex.quote(script)}", timeout=8).returncode == 0
 
+def webview_store_exists(package):
+    """True if the clone's WebView Cookies file exists at all. It's only created the
+    first time the app's embedded browser view actually runs, so a never-opened app
+    (or one whose data was just reset) won't have it yet -- distinct from any other
+    reason inject_roblox_cookie() might fail."""
+    return run_cmd(f"su -c 'test -f {_webview_cookies_path(package)}'", timeout=4).returncode == 0
+
 def has_roblox_cookie(package):
     """True if the clone's WebView cookie store already holds a .ROBLOSECURITY
     cookie — i.e. it has been logged in before (by this feature or manually)."""
@@ -1070,24 +1077,24 @@ def auto_login_accounts(path, packages, cfg):
     used = set()
     for pkg in packages:
         if has_roblox_cookie(pkg):
-            results.append({'package': pkg, 'ok': None, 'detail': 'Already has a stored login; left untouched'})
+            results.append({'package': pkg, 'ok': None, 'detail': 'already logged in'})
             continue
         idx, account = next(((i, a) for i, a in enumerate(accounts) if i not in used), (None, None))
         if account is None:
-            results.append({'package': pkg, 'ok': False, 'detail': 'No spare account left in the file'})
+            results.append({'package': pkg, 'ok': False, 'detail': 'no account left in file'})
             continue
         used.add(idx)
         uid, uname = validate_roblox_cookie(account['cookie'])
         if not uid:
-            results.append({'package': pkg, 'ok': False, 'detail': f"{account['label']}: cookie is dead or unreachable"})
+            results.append({'package': pkg, 'ok': False, 'detail': 'dead cookie'})
             continue
         pid = (run_cmd(f"su -c 'pidof {pkg}'", timeout=4).stdout or '').strip()
         if pid:
             run_cmd(f"su -c 'kill -9 {pid}'", timeout=4)  # single-process stop, never am force-stop (see CLAUDE.md)
             time.sleep(2)
         if not inject_roblox_cookie(pkg, account['cookie']):
-            results.append({'package': pkg, 'ok': False,
-                             'detail': f"{uname}: could not write the cookie (its WebView storage is missing — launch {pkg} once manually to create it, then run this option again)"})
+            detail = 'open it once first, then retry' if not webview_store_exists(pkg) else 'could not write cookie'
+            results.append({'package': pkg, 'ok': False, 'detail': detail})
             continue
         cfg.setdefault('selected_packages', [])
         if pkg not in cfg['selected_packages']:
@@ -1100,9 +1107,8 @@ def auto_login_accounts(path, packages, cfg):
         # (e.g. place 121864768012064 was labeled 'World_Zero' but is actually 'Fish It').
         real_name = resolve_place_name(account['place_id'])
         cfg['package_game_names'][pkg] = real_name or account['label']
-        shown_name = real_name or f"{account['label']} (unresolved; using the file's label)"
-        results.append({'package': pkg, 'ok': True,
-                         'detail': f"Cookie injected for {uname}; selected and will join {shown_name} ({account['place_id']}) next time {pkg} starts (Option 8) — nothing opened now"})
+        shown_name = real_name or account['label']
+        results.append({'package': pkg, 'ok': True, 'detail': f"{uname} -> {shown_name}"})
     save_config()
     return results
 
@@ -2657,12 +2663,10 @@ def interactive_menu():
                 if not pkgs:
                     print("[!] No Roblox packages detected. Run Option 2 first.")
                 else:
-                    print(f"\nChecking {len(pkgs)} package(s) against {path} ...")
                     for r in auto_login_accounts(path, pkgs, config):
-                        tag = 'OK  ' if r['ok'] else ('SKIP' if r['ok'] is None else 'FAIL')
-                        print(f"  {tag} {r['package'] or '(file)':<22} {r['detail']}")
-                    print("\nAny package that logged in is now selected (Option 2) with its place ID assigned (Option 3).")
-                    print("Nothing was opened just now -- it joins automatically the next time it's launched (Option 8).")
+                        tag = 'OK' if r['ok'] else ('SKIP' if r['ok'] is None else 'FAIL')
+                        print(f"  {tag:<4} {r['package'] or '(file)'}: {r['detail']}")
+                    print("Joins automatically on next launch (Option 8).")
             pause()
 
         elif choice == '0':
