@@ -37,8 +37,8 @@ import copy
 import sqlite3
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.55-REI-REJOIN"
-BUILD_TIME = "2026-12-12 11:30:00 UTC"
+BUILD_VERSION = "v6.9.56-REI-REJOIN"
+BUILD_TIME = "2026-12-12 17:55:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -968,6 +968,36 @@ def validate_roblox_cookie(cookie):
         pass
     return None, None
 
+def resolve_place_name(place_id):
+    """The real Roblox game name for a place ID, straight from Roblox's own API --
+    never trust a login_cookies.txt label as the display name: the user's own file
+    labeled place ID 121864768012064 'World_Zero' when the place is actually 'Fish It'
+    (observed live). None if place_id isn't numeric or both API calls fail."""
+    place_id = str(place_id).strip()
+    if not place_id.isdigit():
+        return None
+    body = _curl_get(f'https://apis.roblox.com/universes/v1/places/{place_id}/universe')
+    try:
+        universe_id = json.loads(body).get('universeId')
+    except (ValueError, AttributeError):
+        universe_id = None
+    if not universe_id:
+        return None
+    body = _curl_get(f'https://games.roblox.com/v1/games?universeIds={universe_id}')
+    try:
+        games = json.loads(body).get('data') or []
+        name = games[0]['name'] if games else None
+    except (ValueError, AttributeError, KeyError, IndexError):
+        return None
+    if not name:
+        return None
+    # Real Roblox titles carry decorative update tags/emoji (e.g. "[cloud UPD] Fish
+    # It! fish-emoji") that count as 1-2 chars in Python's len() but render double-
+    # width in most terminals, which would throw off the dashboard's column math.
+    name = re.sub(r'\[[^\]]*\]', '', name)
+    name = re.sub(r'[^\x00-\x7F]', '', name)
+    return name.strip() or None
+
 def _login_stuck_on_verification(package):
     """True if the clone's newest Player log shows Roblox's new-device auth gate
     (repeated HTTP 401s right after userDidLogin) rather than a cleared session.
@@ -1064,9 +1094,14 @@ def auto_login_accounts(path, packages, cfg):
         cfg['package_account_names'][pkg] = uname
         cfg['game_method'] = 'each'
         cfg['package_games'][pkg] = account['place_id']
-        cfg['package_game_names'][pkg] = account['label']
+        # The file's own label is just whatever the user typed before '_Place_ID' --
+        # resolve the place ID itself against Roblox's API for the real game name
+        # (e.g. place 121864768012064 was labeled 'World_Zero' but is actually 'Fish It').
+        real_name = resolve_place_name(account['place_id'])
+        cfg['package_game_names'][pkg] = real_name or account['label']
+        shown_name = real_name or f"{account['label']} (unresolved; using the file's label)"
         results.append({'package': pkg, 'ok': True,
-                         'detail': f"Logged in as {uname}; selected and joining {account['label']} ({account['place_id']})"})
+                         'detail': f"Logged in as {uname}; selected and joining {shown_name} ({account['place_id']})"})
     save_config()
     return results
 
