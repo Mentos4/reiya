@@ -10,9 +10,9 @@
 ## 🚨 MANDATORY AGENT WORKFLOW
 Whenever you modify, fix, or update any code in this repository:
 1. **Commit and Push Immediately:** Always run git commit and `git push origin main` after completing edits.
-2. **Provide Update Command:** Always end your turn by giving the user the exact Termux update command:
+2. **Provide Update Command:** Always end your turn by giving the user the exact Termux update command (repairs Termux's own `curl`/`python`/`expect` deps if broken, fetches the latest script, auto-picks Option 8 — see `run.md` section 1 and `start_reiya_visible.sh`):
 ```bash
-rm -f ~/reiya_terminal.py && curl -sL "https://raw.githubusercontent.com/Mentos4/reiya/main/reiya_terminal.py?t=$(date +%s)" -o ~/reiya_terminal.py && python ~/reiya_terminal.py
+bash <(curl -sL "https://raw.githubusercontent.com/Mentos4/reiya/main/start_reiya_visible.sh?t=$(date +%s)")
 ```
 3. **Include Date & Summary:** Document what changed in the response with the timestamp.
 
