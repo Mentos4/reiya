@@ -37,8 +37,8 @@ import copy
 import math
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.37-REI-REJOIN"
-BUILD_TIME = "2026-10-28 15:20:30 UTC"
+BUILD_VERSION = "v6.9.38-REI-REJOIN"
+BUILD_TIME = "2026-12-12 01:11:57 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -89,6 +89,7 @@ DEFAULT_CONFIG = {
     'webhook_interval': 60,
     'autoexecute_path': '/sdcard/Delta/Autoexecute',
     'home_rejoin_enabled': True,
+    'lock_rotation': True,  # lock the screen to landscape so clones can't auto-rotate (needs root)
     'auto_sort': True,  # tile the Noka clone windows into a screen-filling grid after (re)launch
     # Grace period before a running package stuck on 'Unknown' is force-stopped and
     # relaunched. 0 = rejoin on the first Unknown reading (Home Rejoin turns it off).
@@ -233,6 +234,18 @@ def check_su_works():
     out = run_cmd("su -c 'id'", timeout=2).stdout
     return 'uid=0' in out or 'root' in out.lower()
 
+_rotation_locked_at = 0.0
+
+def lock_rotation(force=False):
+    """Turn off auto-rotate and pin the screen to landscape (needs root; no-op otherwise).
+    Re-applied at most every 30s because a clone or the cloud-phone panel can undo it."""
+    global _rotation_locked_at
+    now = time.time()
+    if not force and now - _rotation_locked_at < 30:
+        return
+    _rotation_locked_at = now
+    run_cmd("su -c 'settings put system accelerometer_rotation 0; settings put system user_rotation 1'", timeout=4)
+
 def clear_terminal_screen():
     """Clear terminal screen completely preventing duplicate overlapping headers."""
     try:
@@ -324,10 +337,6 @@ def get_running_packages(packages):
     cmd = f"su -c 'for p in {' '.join(packages)}; do if pidof \"$p\" >/dev/null; then echo \"$p\"; fi; done'"
     res = run_cmd(cmd, timeout=6)
     return set(res.stdout.split()) if res.returncode == 0 else None
-
-def is_app_running(package):
-    """True only if pidof reports a real process (error text is never parsed as a PID)."""
-    return package in (get_running_packages([package]) or ())
 
 def get_active_package_tasks(packages):
     """Return packages that still own a live Activity, or None when the dump is unavailable.
@@ -626,6 +635,8 @@ def _resolve_private_share_urls(package, navigation_url):
 
 def launch_game(package, game_id, prefer='component'):
     """True: accepted; False: failed; None: dispatch outcome unknown (do not retry now)."""
+    if config.get('lock_rotation', True):
+        lock_rotation()
     with _APP_CONTROL_LOCK:
         return _launch_game_locked(package, game_id, prefer)
 
@@ -2224,6 +2235,7 @@ def interactive_menu():
             ask_int("Max Retries", 'retry_count')
             print("Sequential Launch: 5 seconds between apps; no Ingame wait.")
             ask_bool("Auto-sort Roblox windows into a grid after launch?", 'auto_sort')
+            ask_bool("Lock screen rotation to landscape?", 'lock_rotation')
             ask_int("Retry Batch Delay seconds", 'retry_delay')
             ask_int("Minimum Rejoin Cooldown seconds", 'rejoin_cooldown')
             ask_int("Per-App RAM Refresh seconds", 'app_ram_refresh_interval')
