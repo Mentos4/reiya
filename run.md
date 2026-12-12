@@ -59,7 +59,12 @@ cat >> "$HOME/.bash_profile" <<'PROFILE'
 [[ -f "$HOME/.bashrc" ]] && source "$HOME/.bashrc"
 PROFILE
 fi
+
+unset REIYA_VISIBLE_STARTED
+source <(curl -sL "https://raw.githubusercontent.com/Mentos4/reiya/main/start_reiya_visible.sh?t=$(date +%s)")
 ```
+
+That last line also launches it immediately, right after setting up the hook — so this one paste both installs autostart for next time AND runs it right now, instead of silently finishing with no visible result.
 
 What this does:
 - Hooks section 1's command into `~/.bashrc` (guarded so it only fires once per Termux session).
