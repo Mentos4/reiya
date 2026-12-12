@@ -18,9 +18,33 @@ echo "[1/4] Checking Termux dependencies..."
 unset LD_LIBRARY_PATH
 export DEBIAN_FRONTEND=noninteractive
 
-if ! command -v python >/dev/null 2>&1 || ! command -v expect >/dev/null 2>&1 || ! curl --version >/dev/null 2>&1; then
+if ! command -v python >/dev/null 2>&1 || ! command -v expect >/dev/null 2>&1 || ! curl --version >/dev/null 2>&1 \
+   || ! command -v termux-storage-get >/dev/null 2>&1; then
     apt update -y
-    apt install -y python expect curl ca-certificates
+    apt install -y python expect curl ca-certificates termux-api
+fi
+
+# termux-api above is only the CLI package (termux-storage-get etc.) -- Option 13's file
+# Browse also needs the separate Termux:API Android app installed, which `pkg install`
+# cannot do. Best-effort only: it needs the SAME signing key as whatever installed Termux
+# itself (Play Store, F-Droid, ...), so it very likely fails here with
+# INSTALL_FAILED_SHARED_USER_INCOMPATIBLE on a Play-Store Termux -- that's expected, not a
+# bug, and Option 13 already explains the manual fallback when the app isn't present.
+if ! pm list packages 2>/dev/null | grep -q com.termux.api; then
+    echo "    Installing the Termux:API app (needed for Option 13's file Browse)..."
+    REL_URL=$(curl -sL "https://api.github.com/repos/termux/termux-api/releases/latest" \
+        | grep -o '"browser_download_url": *"[^"]*\.apk"' | head -1 | cut -d'"' -f4)
+    if [ -n "$REL_URL" ]; then
+        APK="$PREFIX/tmp/termux-api.apk"
+        curl -sL "$REL_URL" -o "$APK"
+        if su -c "pm install -r '$APK'" 2>&1 | grep -qi success; then
+            echo "    Installed."
+        else
+            echo "    Could not auto-install it (signing-key mismatch with your Termux install is"
+            echo "    the common cause) -- install 'Termux:API' manually from the same source as"
+            echo "    Termux itself (Play Store, F-Droid, etc.) instead."
+        fi
+    fi
 fi
 
 if ! curl --version >/dev/null 2>&1; then
