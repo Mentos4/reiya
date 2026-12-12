@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.60-REI-REJOIN"
-BUILD_TIME = "2026-12-12 19:30:00 UTC"
+BUILD_VERSION = "v6.9.61-REI-REJOIN"
+BUILD_TIME = "2026-12-12 19:50:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -1010,38 +1010,6 @@ def resolve_place_name(place_id):
     name = re.sub(r'[^\x00-\x7F]', '', name)
     return name.strip() or None
 
-def _login_stuck_on_verification(package):
-    """True if the clone's newest Player log shows Roblox's new-device auth gate
-    (repeated HTTP 401s right after userDidLogin) rather than a cleared session.
-    Nothing in this script can satisfy that gate; only a human tapping through
-    that clone's own Sign-In screen once (password or emailed code) can."""
-    script = f'F={_newest_logs_sh(package)}; [ -n "$F" ] && grep -ac "status:401" "$F" || echo 0'
-    out = (run_cmd(f"su -c {shlex.quote(script)}", timeout=5).stdout or '0').strip().splitlines()
-    try:
-        return int(out[-1] or 0) >= 2
-    except ValueError:
-        return False
-
-def list_cookie_file_candidates():
-    """'.txt' files sitting in Termux's home dir and the SD-card shared symlink (if
-    termux-setup-storage has been run), for Option 13's browse-by-number picker.
-    Users don't all name this file 'login_cookies.txt', so this lists what's
-    actually on disk instead of guessing one name -- the user still picks it
-    by hand, this just saves typing a path blind."""
-    dirs = [os.path.expanduser('~')]
-    shared = os.path.join(os.path.expanduser('~'), 'storage', 'shared')
-    if os.path.isdir(shared):
-        dirs.append(shared)
-    found = []
-    for d in dirs:
-        try:
-            for name in sorted(os.listdir(d)):
-                if name.lower().endswith('.txt'):
-                    found.append(os.path.join(d, name))
-        except OSError:
-            pass
-    return found
-
 def browse_for_cookie_file():
     """Use Termux:API's system document picker (if installed) so the user can tap-select
     a file instead of typing a path, for Option 13. Returns the local path the picked
@@ -1086,10 +1054,14 @@ def parse_login_cookies_file(path):
 def auto_login_accounts(path, packages, cfg):
     """For each package not already holding a stored login, claim the next unused
     account from `path`, validate its cookie, stop the clone (single-process
-    kill, never am force-stop — see CLAUDE.md), inject the cookie, cold-launch,
-    and check whether it cleared Roblox's verification gate. On success, auto-
-    selects the package (Option 2) and assigns its paired place ID (Option 3),
-    then sends the game link immediately. Returns one result dict per package."""
+    kill, never am force-stop — see CLAUDE.md) and inject the cookie into its
+    WebView storage. Deliberately does NOT launch the app: the whole point is to
+    stay silent/background-only here. The injected cookie only takes effect, and
+    can only be confirmed clear of Roblox's one-time verification gate, the next
+    time something actually starts that package (e.g. Option 8). On success,
+    auto-selects the package (Option 2) and assigns its paired place ID (Option 3)
+    so that next launch needs no further setup. Returns one result dict per
+    package."""
     accounts = parse_login_cookies_file(path)
     if not accounts:
         return [{'package': None, 'ok': False, 'detail': f"No '<Label>_Place_ID' / 'Account_ID' pairs found in {path}"}]
@@ -1109,33 +1081,13 @@ def auto_login_accounts(path, packages, cfg):
         if not uid:
             results.append({'package': pkg, 'ok': False, 'detail': f"{account['label']}: cookie is dead or unreachable"})
             continue
-        def _stop(pkg=pkg):
-            pid = (run_cmd(f"su -c 'pidof {pkg}'", timeout=4).stdout or '').strip()
-            if pid:
-                run_cmd(f"su -c 'kill -9 {pid}'", timeout=4)  # single-process stop, never am force-stop (see CLAUDE.md)
-                time.sleep(2)
-        _stop()
+        pid = (run_cmd(f"su -c 'pidof {pkg}'", timeout=4).stdout or '').strip()
+        if pid:
+            run_cmd(f"su -c 'kill -9 {pid}'", timeout=4)  # single-process stop, never am force-stop (see CLAUDE.md)
+            time.sleep(2)
         if not inject_roblox_cookie(pkg, account['cookie']):
-            # Killing a clone mid-session can leave Chromium's WAL rolled back with no
-            # Cookies file at all (observed live). One blank cold start lets it recreate
-            # its own store, then retry once before giving up.
-            run_cmd(f"su -c 'am start -n {pkg}/com.roblox.client.ActivityNativeMain -f 0x10000000'", timeout=6)
-            time.sleep(8)
-            _stop()
-            if not inject_roblox_cookie(pkg, account['cookie']):
-                results.append({'package': pkg, 'ok': False,
-                                 'detail': f"{uname}: could not write the cookie (its WebView storage is missing/unreadable even after a fresh cold start)"})
-                continue
-        # A cold start must deliver the join link itself, like every other cold
-        # launch in this script (launch() in _loop, launch_packages_in_order):
-        # a generic `am start` first and a second launch_game() afterward drops
-        # the deep link (the component isn't ready for a second intent yet) and
-        # leaves the clone sitting on Home with no game joined — observed live.
-        launch_game(pkg, account['place_id'])
-        time.sleep(12)
-        if _login_stuck_on_verification(pkg):
             results.append({'package': pkg, 'ok': False,
-                             'detail': f"{uname}: Roblox is asking for one-time identity verification on-screen in {pkg} — clear it there once (password or emailed code), then run this option again"})
+                             'detail': f"{uname}: could not write the cookie (its WebView storage is missing — launch {pkg} once manually to create it, then run this option again)"})
             continue
         cfg.setdefault('selected_packages', [])
         if pkg not in cfg['selected_packages']:
@@ -1150,7 +1102,7 @@ def auto_login_accounts(path, packages, cfg):
         cfg['package_game_names'][pkg] = real_name or account['label']
         shown_name = real_name or f"{account['label']} (unresolved; using the file's label)"
         results.append({'package': pkg, 'ok': True,
-                         'detail': f"Logged in as {uname}; selected and joining {shown_name} ({account['place_id']})"})
+                         'detail': f"Cookie injected for {uname}; selected and will join {shown_name} ({account['place_id']}) next time {pkg} starts (Option 8) — nothing opened now"})
     save_config()
     return results
 
@@ -2686,44 +2638,31 @@ def interactive_menu():
 
         elif choice == '13':
             print("\n--- [ AUTO-LOGIN ACCOUNTS FROM COOKIE FILE ] ---")
-            print("File format: blocks of '<Label>_Place_ID = <id>' then 'Account_ID = <.ROBLOSECURITY cookie>'.")
-            print("If the file is on the SD card, Termux can't read it directly: run 'termux-setup-storage' once,")
-            print("then 'cp ~/storage/shared/<your file> ~/' to copy it into Termux's own home directory.")
-            cur_path = config.get('login_cookies_path', DEFAULT_CONFIG['login_cookies_path'])
-            candidates = list_cookie_file_candidates()
-            if candidates:
-                print("\n.txt files found:")
-                for i, c in enumerate(candidates, 1):
-                    print(f"  {i}. {c}")
-            else:
-                print("\nNo .txt files found in ~ (or ~/storage/shared, if termux-setup-storage has been run).")
-            has_browse = shutil.which('termux-storage-get') is not None
-            if has_browse:
-                print("  B. Browse (opens the system file picker; needs Termux:API)")
-            sel = prompt(f"Pick a number above, or type a path [{cur_path}]: ").strip()
-            if has_browse and sel.lower() == 'b':
+            print("File format: blocks of '<Label>_Place_ID = <id>' (label optional) then 'Account_ID = <.ROBLOSECURITY cookie>'.")
+            path = None
+            if shutil.which('termux-storage-get'):
                 print("Opening the file picker -- check your screen and pick the file...")
                 picked = browse_for_cookie_file()
-                new_path = picked or ''
-                if not picked:
+                if picked:
+                    config['login_cookies_path'] = picked
+                    save_config()
+                    path = picked
+                else:
                     print("[!] No file was picked (cancelled, timed out, or Termux:API isn't responding).")
-            elif sel.isdigit() and 1 <= int(sel) <= len(candidates):
-                new_path = candidates[int(sel) - 1]
             else:
-                new_path = sel
-            if new_path:
-                config['login_cookies_path'] = new_path
-                save_config()
-            path = config.get('login_cookies_path', cur_path)
-            pkgs = get_target_packages(config) or get_roblox_packages()
-            if not pkgs:
-                print("[!] No Roblox packages detected. Run Option 2 first.")
-            else:
-                print(f"\nChecking {len(pkgs)} package(s) against {path} ...")
-                for r in auto_login_accounts(path, pkgs, config):
-                    tag = 'OK  ' if r['ok'] else ('SKIP' if r['ok'] is None else 'FAIL')
-                    print(f"  {tag} {r['package'] or '(file)':<22} {r['detail']}")
-                print("\nAny package that logged in is now selected (Option 2) with its place ID assigned (Option 3) — Option 8 needs no further setup for it.")
+                print("[!] Termux:API isn't installed, so the file picker isn't available ('pkg install termux-api'")
+                print("    plus the Termux:API app from the same source as Termux itself -- Play Store, F-Droid, etc.).")
+            if path:
+                pkgs = get_target_packages(config) or get_roblox_packages()
+                if not pkgs:
+                    print("[!] No Roblox packages detected. Run Option 2 first.")
+                else:
+                    print(f"\nChecking {len(pkgs)} package(s) against {path} ...")
+                    for r in auto_login_accounts(path, pkgs, config):
+                        tag = 'OK  ' if r['ok'] else ('SKIP' if r['ok'] is None else 'FAIL')
+                        print(f"  {tag} {r['package'] or '(file)':<22} {r['detail']}")
+                    print("\nAny package that logged in is now selected (Option 2) with its place ID assigned (Option 3).")
+                    print("Nothing was opened just now -- it joins automatically the next time it's launched (Option 8).")
             pause()
 
         elif choice == '0':
