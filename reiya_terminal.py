@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.65-REI-REJOIN"
-BUILD_TIME = "2026-12-12 21:30:00 UTC"
+BUILD_VERSION = "v6.9.66-REI-REJOIN"
+BUILD_TIME = "2026-12-12 21:45:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -2237,8 +2237,7 @@ class TerminalRejoinLoop:
                     break
 
         if stop_event.wait(8):
-            for pkg in packages:
-                self.set_status(pkg, 'Stopped')
+            self._close_all(packages)
             return
 
         none_since = None
@@ -2336,7 +2335,14 @@ class TerminalRejoinLoop:
 
             stop_event.wait(poll)
 
+        self._close_all(packages)
+
+    def _close_all(self, packages):
+        """Exiting Option 8 closes every package it was rejoining -- explicit user request,
+        so nothing from the auto-rejoin loop is left running behind it. Single-process
+        kill, never am force-stop (see CLAUDE.md)."""
         for pkg in packages:
+            kill_single_pid(pkg)
             self.set_status(pkg, 'Stopped')
 
 rejoin_engine = TerminalRejoinLoop()
