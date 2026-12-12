@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.58-REI-REJOIN"
-BUILD_TIME = "2026-12-12 18:25:00 UTC"
+BUILD_VERSION = "v6.9.59-REI-REJOIN"
+BUILD_TIME = "2026-12-12 19:10:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -1021,6 +1021,26 @@ def _login_stuck_on_verification(package):
         return int(out[-1] or 0) >= 2
     except ValueError:
         return False
+
+def list_cookie_file_candidates():
+    """'.txt' files sitting in Termux's home dir and the SD-card shared symlink (if
+    termux-setup-storage has been run), for Option 13's browse-by-number picker.
+    Users don't all name this file 'login_cookies.txt', so this lists what's
+    actually on disk instead of guessing one name -- the user still picks it
+    by hand, this just saves typing a path blind."""
+    dirs = [os.path.expanduser('~')]
+    shared = os.path.join(os.path.expanduser('~'), 'storage', 'shared')
+    if os.path.isdir(shared):
+        dirs.append(shared)
+    found = []
+    for d in dirs:
+        try:
+            for name in sorted(os.listdir(d)):
+                if name.lower().endswith('.txt'):
+                    found.append(os.path.join(d, name))
+        except OSError:
+            pass
+    return found
 
 def parse_login_cookies_file(path):
     """Parse '<Label>_Place_ID = <id>' then 'Account_ID = <cookie>' pairs (blank-
@@ -2652,9 +2672,17 @@ def interactive_menu():
             print("\n--- [ AUTO-LOGIN ACCOUNTS FROM COOKIE FILE ] ---")
             print("File format: blocks of '<Label>_Place_ID = <id>' then 'Account_ID = <.ROBLOSECURITY cookie>'.")
             print("If the file is on the SD card, Termux can't read it directly: run 'termux-setup-storage' once,")
-            print("then 'cp ~/storage/shared/login_cookies.txt ~/' to copy it into Termux's own home directory.")
+            print("then 'cp ~/storage/shared/<your file> ~/' to copy it into Termux's own home directory.")
             cur_path = config.get('login_cookies_path', DEFAULT_CONFIG['login_cookies_path'])
-            new_path = prompt(f"Cookie file path [{cur_path}]: ").strip()
+            candidates = list_cookie_file_candidates()
+            if candidates:
+                print("\n.txt files found:")
+                for i, c in enumerate(candidates, 1):
+                    print(f"  {i}. {c}")
+            else:
+                print("\nNo .txt files found in ~ (or ~/storage/shared, if termux-setup-storage has been run).")
+            sel = prompt(f"Pick a number above, or type a path [{cur_path}]: ").strip()
+            new_path = candidates[int(sel) - 1] if sel.isdigit() and 1 <= int(sel) <= len(candidates) else sel
             if new_path:
                 config['login_cookies_path'] = new_path
                 save_config()
