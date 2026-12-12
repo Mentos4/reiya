@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.57-REI-REJOIN"
-BUILD_TIME = "2026-12-12 18:15:00 UTC"
+BUILD_VERSION = "v6.9.58-REI-REJOIN"
+BUILD_TIME = "2026-12-12 18:25:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -1037,10 +1037,11 @@ def parse_login_cookies_file(path):
         line = raw_line.strip()
         if not line:
             continue
-        m_place = re.match(r'(.+?)_Place_ID\s*=\s*(\S+)', line, re.IGNORECASE)
+        m_place = re.match(r'(?:(.+?)_)?Place_ID\s*=\s*(\S+)', line, re.IGNORECASE)
         m_acct = re.match(r'Account_ID\s*=\s*(.+)', line, re.IGNORECASE)
         if m_place:
-            label, place_id = m_place.group(1).strip(), m_place.group(2).strip()
+            label = m_place.group(1).strip() if m_place.group(1) else None
+            place_id = m_place.group(2).strip()
         elif m_acct and place_id:
             accounts.append({'label': label or 'Game', 'place_id': place_id, 'cookie': m_acct.group(1).strip()})
             label = place_id = None
