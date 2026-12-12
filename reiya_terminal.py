@@ -37,8 +37,8 @@ import copy
 import sqlite3
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.54-REI-REJOIN"
-BUILD_TIME = "2026-12-12 03:05:00 UTC"
+BUILD_VERSION = "v6.9.55-REI-REJOIN"
+BUILD_TIME = "2026-12-12 11:30:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -1225,11 +1225,10 @@ def launch_packages_in_order(packages, cfg, stop_event=None):
         print(f"Launching {pkg}; next app waits {CLONE_LAUNCH_DELAY_SECONDS} seconds, not for Ingame...")
         if cfg.get('force_landscape', True):
             force_landscape(force=True)  # the window must start in landscape or it is clamped to the portrait width
+            hold_landscape()  # start re-asserting now, not after dispatch (see _loop's launch())
         if cfg.get('auto_sort', True):  # a window that STARTS now opens already in its slot
             place_package(pkg, packages)
         outcome = launch_game(pkg, gid)
-        if cfg.get('force_landscape', True):
-            hold_landscape()
         next_launch_at = time.monotonic() + CLONE_LAUNCH_DELAY_SECONDS
         attempted.add(pkg)
         if outcome is not True:
@@ -2089,14 +2088,20 @@ class TerminalRejoinLoop:
                     return False
                 if cfg.get('force_landscape', True):
                     force_landscape(force=True)  # before the window starts, so its saved slot matches landscape
+                    # Start the 0.2s re-assertion loop NOW, not after dispatch: a cold
+                    # process can flip to portrait for a moment in its first second alive
+                    # (before this was moved here, that flip landed in the gap between
+                    # force_landscape()'s one-shot fix and hold_landscape() starting
+                    # afterward), and a flip clamps the floating window to the portrait
+                    # width, overwriting the correct slot place_package() just wrote
+                    # (observed live: a slot's x=1248..1920 ends up saved as 528..1200).
+                    hold_landscape()
                 st = state[pkg]
                 self.last_launch[pkg] = time.time()
                 st['state'] = 'loading'
                 if auto_sort and cold:  # a process about to START opens in its slot
                     place_package(pkg, packages)
                 ok = launch_game(pkg, _resolve_package_game_id(pkg, cfg), prefer=prefer)
-                if cfg.get('force_landscape', True):
-                    hold_landscape()
                 # Cooldown/grace start after dispatch finishes, not before slow su calls.
                 completed = time.time()
                 next_launch_at = time.monotonic() + CLONE_LAUNCH_DELAY_SECONDS
