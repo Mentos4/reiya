@@ -17,11 +17,17 @@ echo "========================================"
 echo "[1/4] Checking Termux dependencies..."
 unset LD_LIBRARY_PATH
 export DEBIAN_FRONTEND=noninteractive
+# DEBIAN_FRONTEND=noninteractive alone does NOT silence dpkg's own conffile
+# ("Y/I/N/O/D/Z") prompt -- an upgraded package (e.g. openssl) whose config file was
+# also touched on-device hits this every time and hangs forever waiting on stdin that
+# never comes in an automated/background run (observed live). These flags force the
+# default ("keep what's on disk") instead of asking.
+APT_OPTS="-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
 
 if ! command -v python >/dev/null 2>&1 || ! command -v expect >/dev/null 2>&1 || ! curl --version >/dev/null 2>&1 \
    || ! command -v termux-storage-get >/dev/null 2>&1; then
     apt update -y
-    apt install -y python expect curl ca-certificates termux-api
+    apt install $APT_OPTS -y python expect curl ca-certificates termux-api
 fi
 
 # termux-api above is only the CLI package (termux-storage-get etc.) -- Option 13's file
@@ -49,11 +55,11 @@ fi
 
 if ! curl --version >/dev/null 2>&1; then
     echo "    curl is broken (library mismatch); reinstalling it..."
-    apt install --reinstall -y openssl libcurl curl ca-certificates
+    apt install $APT_OPTS --reinstall -y openssl libcurl curl ca-certificates
     hash -r
     if ! curl --version >/dev/null 2>&1; then
         echo "    Still broken; running a full upgrade (last resort)..."
-        apt full-upgrade -y
+        apt full-upgrade $APT_OPTS -y
         hash -r
     fi
 fi
