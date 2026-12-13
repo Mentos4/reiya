@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.79-REI-REJOIN"
-BUILD_TIME = "2026-12-14 01:00:00 UTC"
+BUILD_VERSION = "v6.9.80-REI-REJOIN"
+BUILD_TIME = "2026-12-14 01:45:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -728,26 +728,44 @@ def write_client_app_settings(package, fastflags):
     An empty dict removes any previous override file, so turning the feature off doesn't
     leave stale flags applied to the next launch.
 
-    Written to TWO candidate directories, since the real folder Roblox's Android client
-    reads from wasn't confirmed before v6.9.78 shipped (the preset had zero visible effect
-    in-game -- real bug). Community-sourced Android path lists for FastFlags give
-    `files/exe/ClientSettings/`, not the plain `files/ClientSettings/` this originally used
-    -- so write both; whichever one the installed client build doesn't read is just a
-    harmless unused extra file."""
+    Path confirmed by decompiling the real free.nokaA APK (classes2.dex): the literal
+    string "exe/ClientSettings/ClientAppSettings.json" is hardcoded there, right next to
+    "exe/ssl/cacert.pem" -- matching a community report that ClientSettings lives "in the
+    same folder where ssl is located". The plain files/ClientSettings/ path this used
+    before v6.9.80 is NOT referenced anywhere in the app for this file; dropped.
+
+    Also fixes a second, bigger real bug found live on a real device (v6.9.80): writing
+    via `su`/root left the directory and file with mode 700/600 (unreadable by the app's
+    own non-root process) AND the WRONG SELinux category set -- confirmed live via
+    `ls -Z`: Roblox's own legitimate files under files/exe/ carry a per-app MCS category
+    set (e.g. `u:object_r:app_data_file:s0:c110,c256,c512,c768`), while a freshly
+    `mkdir`/`echo`'d file from a root shell only gets the bare type (`...app_data_file:s0`,
+    no categories) -- an MCS category mismatch is an unconditional SELinux deny regardless
+    of Unix permission bits, so even a world-readable (644) file was still unreadable to
+    Roblox's own confined process. Same root cause/fix pattern as a libssh2 library file
+    that needed the same category-copy treatment in an earlier session. Now chmods
+    world-readable/traversable AND copies the SELinux category set from the app's own
+    `files` directory (always present once the package is installed, carries the same
+    per-app category as everything inside it) onto the new directory/file, so Roblox's
+    own process can actually open what we just wrote -- previously it would silently fail
+    to apply (no crash, just ignored), exactly the "nothing changed in-game" symptom
+    reported."""
     if not valid_pkg(package):
         return False
     base_dir = f"/data/data/{package}/files"
-    directories = (f"{base_dir}/ClientSettings", f"{base_dir}/exe/ClientSettings")
-    results = []
-    for directory in directories:
-        path = f"{directory}/ClientAppSettings.json"
-        if not fastflags:
-            res = run_cmd(f"su -c 'rm -f {path}'", timeout=5)
-        else:
-            payload = base64.b64encode(json.dumps(fastflags, sort_keys=True).encode('utf-8')).decode('ascii')
-            res = run_cmd(f"su -c 'mkdir -p {directory} && echo {payload} | base64 -d > {path}'", timeout=6)
-        results.append(res.returncode == 0)
-    return any(results)
+    directory = f"{base_dir}/exe/ClientSettings"
+    path = f"{directory}/ClientAppSettings.json"
+    if not fastflags:
+        res = run_cmd(f"su -c 'rm -f {path}'", timeout=5)
+        return res.returncode == 0
+    payload = base64.b64encode(json.dumps(fastflags, sort_keys=True).encode('utf-8')).decode('ascii')
+    res = run_cmd(
+        f"su -c 'mkdir -p {directory} && echo {payload} | base64 -d > {path} "
+        f"&& chmod 755 {directory} && chmod 644 {path} "
+        f"&& CTX=$(ls -dZ {base_dir} | cut -d\" \" -f1) && chcon -R \"$CTX\" {directory}'",
+        timeout=6,
+    )
+    return res.returncode == 0
 
 def read_window_rect(package):
     """The clone's CURRENT floating-window rect, straight from its App Cloner prefs file.
