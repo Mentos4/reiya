@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.77-REI-REJOIN"
-BUILD_TIME = "2026-12-13 23:45:00 UTC"
+BUILD_VERSION = "v6.9.78-REI-REJOIN"
+BUILD_TIME = "2026-12-14 00:15:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -2861,26 +2861,49 @@ def interactive_menu():
             pause()
 
         elif choice == '5':
-            print("\nTiming Settings:")
-            ask_int("Check Interval seconds", 'check_interval')
-            ask_int("Offline Wait seconds", 'offline_wait')
-            ask_int("Max Retries", 'retry_count')
-            print("Sequential Launch: 5 seconds between apps; no Ingame wait.")
-            ask_bool("Open each Roblox window in its own small top-right slot?", 'auto_sort')
-            ask_bool("Force landscape while clones run (restored when they stop)?", 'force_landscape')
-            ask_int("Retry Batch Delay seconds", 'retry_delay')
-            ask_int("Minimum Rejoin Cooldown seconds", 'rejoin_cooldown')
-            ask_int("Per-App RAM Refresh seconds", 'app_ram_refresh_interval')
-            ask_int("Scheduled maintenance every X hours (0 = disabled; drops system caches + restarts every app)", 'maintenance_interval_hours')
-            ask_bool("Auto-clear CACHE ONLY every 5 hours while Auto Rejoin runs?", 'auto_cache_clear_enabled')
-            ask_bool("Clear ALL App Data on Rejoin (pm clear; may sign out accounts)?", 'clear_cache')
-            ask_int("Launch Grace Period (hide Launching status after X seconds)", 'launch_grace')
-            print("\nGraphics Preset (written to each clone before every cold launch; lowers")
-            print("Roblox's own RAM/CPU/graphics use per clone -- Lowest = best FPS/least usage, for AFK farming):")
-            ask_choice("Graphics preset", 'graphics_preset', ['Off', 'Lowest', 'Low', 'Medium', 'High'])
-            ask_json_dict("Your own FastFlags (raw, applied last so it overrides the preset)", 'ff_custom')
-            save_config()
-            print("\n[+] Timing settings updated.")
+            # (number, label, kind, config key, extra) -- a list menu (pick a number to edit
+            # just that one setting) instead of walking through every setting one by one in
+            # a fixed sequence (explicit user request).
+            timing_settings = [
+                ('1', 'Check Interval seconds', 'int', 'check_interval', None),
+                ('2', 'Offline Wait seconds', 'int', 'offline_wait', None),
+                ('3', 'Max Retries', 'int', 'retry_count', None),
+                ('4', 'Open each Roblox window in its own small top-right slot?', 'bool', 'auto_sort', None),
+                ('5', 'Force landscape while clones run (restored when they stop)?', 'bool', 'force_landscape', None),
+                ('6', 'Retry Batch Delay seconds', 'int', 'retry_delay', None),
+                ('7', 'Minimum Rejoin Cooldown seconds', 'int', 'rejoin_cooldown', None),
+                ('8', 'Per-App RAM Refresh seconds', 'int', 'app_ram_refresh_interval', None),
+                ('9', 'Scheduled maintenance every X hours (0 = disabled; drops system caches + restarts every app)', 'int', 'maintenance_interval_hours', None),
+                ('10', 'Auto-clear CACHE ONLY every 5 hours while Auto Rejoin runs?', 'bool', 'auto_cache_clear_enabled', None),
+                ('11', 'Clear ALL App Data on Rejoin (pm clear; may sign out accounts)?', 'bool', 'clear_cache', None),
+                ('12', 'Launch Grace Period (hide Launching status after X seconds)', 'int', 'launch_grace', None),
+                ('13', 'Graphics preset (written to each clone before every cold launch; Lowest = best FPS/least usage, for AFK farming)', 'choice', 'graphics_preset', ['Off', 'Lowest', 'Low', 'Medium', 'High']),
+                ('14', 'Your own FastFlags (raw JSON, applied last so it overrides the preset)', 'json', 'ff_custom', None),
+            ]
+            while True:
+                print("\n--- [ TIMING & AUTO-REJOIN OPTIONS ] ---")
+                print("(Sequential Launch: fixed 5 seconds between apps; no Ingame wait -- not configurable)")
+                for num, label, _kind, key, _extra in timing_settings:
+                    print(f"{num:>2}. {label}: {config.get(key, DEFAULT_CONFIG.get(key))}")
+                print(" 0. Back")
+                tch = prompt("Select setting to change: ").strip()
+                if tch == '0':
+                    break
+                match = next((s for s in timing_settings if s[0] == tch), None)
+                if not match:
+                    print("[!] Invalid option.")
+                    continue
+                _num, label, kind, key, extra = match
+                if kind == 'int':
+                    ask_int(label, key)
+                elif kind == 'bool':
+                    ask_bool(label, key)
+                elif kind == 'choice':
+                    ask_choice(label, key, extra)
+                elif kind == 'json':
+                    ask_json_dict(label, key)
+                save_config()
+                print("[+] Updated.")
             pause()
 
         elif choice == '6':
