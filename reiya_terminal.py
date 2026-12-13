@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.71-REI-REJOIN"
-BUILD_TIME = "2026-12-13 01:10:00 UTC"
+BUILD_VERSION = "v6.9.72-REI-REJOIN"
+BUILD_TIME = "2026-12-13 01:40:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -115,6 +115,15 @@ DEFAULT_CONFIG = {
     'login_cookies_path': os.path.join(os.path.expanduser('~'), 'login_cookies.txt'),
     'ram_limit_mb': 1200,  # 0 = disabled; Option 5 -- restart a clone (Option 8 only) once its RAM exceeds this
     'maintenance_interval_hours': 3,  # 0 = disabled; Option 5 -- periodic system cache drop + clone restart
+    # Graphics FastFlags (Option 5): written into each clone's own ClientAppSettings.json
+    # before every cold launch, to cut Roblox's own graphics memory use per clone. See
+    # build_fastflags() for exact flags and confidence notes.
+    'fastflags_enabled': False,
+    'ff_disable_post_effects': True,
+    'ff_texture_quality': 'Lowest',
+    'ff_force_min_graphics': True,
+    'ff_graphics_engine': 'Default',  # Default / Vulkan / OpenGL
+    'ff_custom': {},  # raw FastFlag key/value passthrough -- same role as "Your own FastFlags" in PC bootstrapper apps
 }
 
 # Global config state
@@ -168,6 +177,13 @@ def validate_config(values):
 
     if clean.get('game_method') not in ('all', 'each'):
         clean['game_method'] = 'all'
+
+    if clean.get('ff_texture_quality') not in ('Lowest', 'Low', 'Medium', 'High'):
+        clean['ff_texture_quality'] = 'Lowest'
+    if clean.get('ff_graphics_engine') not in ('Default', 'Vulkan', 'OpenGL'):
+        clean['ff_graphics_engine'] = 'Default'
+    if not isinstance(clean.get('ff_custom'), dict):
+        clean['ff_custom'] = {}
 
     # v6.8.96 shipped a 90s wait as the Unknown-rejoin default; v6.8.97 rejoins
     # immediately instead, so drop the old default that got written to disk.
@@ -606,6 +622,67 @@ def place_package(package, packages):
 def place_packages(packages):
     """Write every package's slot. Returns {package: written_ok}."""
     return {pkg: place_package(pkg, packages) for pkg in packages}
+
+# Texture quality override: 0 (lowest) .. 3 (highest). Matches the integer scale used by
+# many published Roblox low-graphics FastFlag guides.
+TEXTURE_QUALITY_LEVELS = {'Lowest': 0, 'Low': 1, 'Medium': 2, 'High': 3}
+GRAPHICS_ENGINES = ('Default', 'Vulkan', 'OpenGL')
+
+def build_fastflags(cfg):
+    """FastFlags to write into every clone before each cold launch (Option 5's Graphics
+    FastFlags section, config keys prefixed ff_), aimed at cutting Roblox's own graphics
+    memory footprint per clone -- the actual lever for running more clones on a RAM-limited
+    cloud phone without each one bloating on its own. Explicit user request: same "save a
+    lot of graphics memory" toggles as their PC launcher, reproduced here using Roblox's
+    own ClientAppSettings.json override mechanism (see write_client_app_settings()).
+
+    Confidence varies: `FFlagDisablePostFx` and `DFIntTextureQualityOverride` are
+    widely and consistently documented across public Roblox low-graphics FastFlag guides.
+    `DFIntDebugFRMQualityLevelOverride` and the Vulkan/OpenGL preference flags are also
+    commonly cited but less universally confirmed across Roblox builds. A flag Roblox
+    doesn't recognize on a given build is simply ignored (no crash), so a stale/wrong
+    entry here degrades to a no-op rather than breaking the app. `ff_custom` is a raw
+    passthrough for FastFlags the user has verified themselves -- same role as "Your own
+    FastFlags" in PC bootstrapper apps -- and is applied last, so it overrides any of the
+    curated flags above that repeat the same key.
+    """
+    if not cfg.get('fastflags_enabled', False):
+        return {}
+    flags = {}
+    if cfg.get('ff_disable_post_effects', True):
+        flags['FFlagDisablePostFx'] = 'True'  # no bloom/color correction/depth of field
+    quality = TEXTURE_QUALITY_LEVELS.get(cfg.get('ff_texture_quality', 'Lowest'), 0)
+    flags['DFIntTextureQualityOverride'] = str(quality)
+    if cfg.get('ff_force_min_graphics', True):
+        flags['DFIntDebugFRMQualityLevelOverride'] = '1'  # pins the in-game quality slider itself to its lowest level
+    engine = cfg.get('ff_graphics_engine', 'Default')
+    if engine == 'Vulkan':
+        flags['FFlagDebugGraphicsPreferVulkan'] = 'True'
+    elif engine == 'OpenGL':
+        flags['FFlagDebugGraphicsPreferOpenGL'] = 'True'
+    custom = cfg.get('ff_custom')
+    if isinstance(custom, dict):
+        flags.update({str(k): str(v) for k, v in custom.items()})  # applied last; wins on a repeated key
+    return flags
+
+def write_client_app_settings(package, fastflags):
+    """Write `fastflags` as Roblox's own ClientAppSettings.json override file inside the
+    clone's private data dir -- read once at process start, the exact mechanism PC
+    bootstrapper apps (Bloxstrap/Fishstrap-style) use via their own ClientSettings folder,
+    just written directly here instead of through a companion launcher app. Needs the
+    write before the process starts, same timing as set_window_prefs()/place_package().
+    An empty dict removes any previous override file, so turning the feature off doesn't
+    leave stale flags applied to the next launch."""
+    if not valid_pkg(package):
+        return False
+    directory = f"/data/data/{package}/files/ClientSettings"
+    path = f"{directory}/ClientAppSettings.json"
+    if not fastflags:
+        run_cmd(f"su -c 'rm -f {path}'", timeout=5)
+        return True
+    payload = base64.b64encode(json.dumps(fastflags, sort_keys=True).encode('utf-8')).decode('ascii')
+    res = run_cmd(f"su -c 'mkdir -p {directory} && echo {payload} | base64 -d > {path}'", timeout=6)
+    return res.returncode == 0
 
 def read_window_rect(package):
     """The clone's CURRENT floating-window rect, straight from its App Cloner prefs file.
@@ -1329,6 +1406,7 @@ def launch_packages_in_order(packages, cfg, stop_event=None):
             hold_landscape()  # start re-asserting now, not after dispatch (see _loop's launch())
         if cfg.get('auto_sort', True):  # a window that STARTS now opens already in its slot
             place_package(pkg, packages)
+        write_client_app_settings(pkg, build_fastflags(cfg))
         outcome = launch_game(pkg, gid)
         next_launch_at = time.monotonic() + CLONE_LAUNCH_DELAY_SECONDS
         attempted.add(pkg)
@@ -1811,6 +1889,7 @@ def cold_restart_package(package, packages, cfg):
         hold_landscape()
     if cfg.get('auto_sort', True):
         place_package(package, packages)
+    write_client_app_settings(package, build_fastflags(cfg))
     return launch_game(package, _resolve_package_game_id(package, cfg))
 
 class MaintenanceThread(threading.Thread):
@@ -2279,6 +2358,8 @@ class TerminalRejoinLoop:
                 st['state'] = 'loading'
                 if auto_sort and cold:  # a process about to START opens in its slot
                     place_package(pkg, packages)
+                if cold:  # FastFlags apply only once, read at process start
+                    write_client_app_settings(pkg, build_fastflags(cfg))
                 ok = launch_game(pkg, _resolve_package_game_id(pkg, cfg), prefer=prefer)
                 # Cooldown/grace start after dispatch finishes, not before slow su calls.
                 completed = time.time()
@@ -2528,6 +2609,32 @@ def ask_bool(label, key):
     if value in ('y', 'n'):
         config[key] = (value == 'y')
 
+def ask_choice(label, key, choices):
+    """Prompt for one of `choices` (case-insensitive); blank or unmatched input keeps the current value."""
+    current = config.get(key, DEFAULT_CONFIG.get(key))
+    value = prompt(f"{label} ({'/'.join(choices)}) [{current}]: ").strip()
+    matched = next((c for c in choices if c.lower() == value.lower()), None)
+    if matched:
+        config[key] = matched
+
+def ask_json_dict(label, key):
+    """Prompt for a raw {\"FFlagName\": \"Value\"} JSON object; blank keeps the current
+    value, invalid JSON (or anything that isn't a JSON object) is rejected with a message
+    and the current value kept."""
+    print(f"{label} (current: {json.dumps(config.get(key, {}))})")
+    value = prompt('Paste a JSON object (e.g. {"FFlagName": "True"}), or leave empty to keep current: ').strip()
+    if not value:
+        return
+    try:
+        parsed = json.loads(value)
+    except (json.JSONDecodeError, ValueError):
+        print("[!] Invalid JSON; keeping current value.")
+        return
+    if isinstance(parsed, dict):
+        config[key] = {str(k): str(v) for k, v in parsed.items()}
+    else:
+        print("[!] Must be a JSON object; keeping current value.")
+
 def pick_game(header, allow_skip=False, id_width=15):
     """Show preset games and read a choice. Returns (name, id), or None when cancelled.
     Blank lines are ignored (some terminals send stray Enters), so only S cancels."""
@@ -2723,6 +2830,14 @@ def interactive_menu():
             ask_bool("Auto-clear CACHE ONLY every 5 hours while Auto Rejoin runs?", 'auto_cache_clear_enabled')
             ask_bool("Clear ALL App Data on Rejoin (pm clear; may sign out accounts)?", 'clear_cache')
             ask_int("Launch Grace Period (hide Launching status after X seconds)", 'launch_grace')
+            print("\nGraphics FastFlags (written to each clone before every cold launch; lowers")
+            print("Roblox's own RAM/graphics use per clone -- same idea as the PC launcher's graphics tweaks):")
+            ask_bool("Enable graphics FastFlags?", 'fastflags_enabled')
+            ask_bool("Disable post effects (bloom/color correction)?", 'ff_disable_post_effects')
+            ask_choice("Texture quality", 'ff_texture_quality', list(TEXTURE_QUALITY_LEVELS))
+            ask_bool("Force minimum in-game graphics quality level?", 'ff_force_min_graphics')
+            ask_choice("Preferred graphics engine", 'ff_graphics_engine', list(GRAPHICS_ENGINES))
+            ask_json_dict("Your own FastFlags (raw, applied last so it overrides the above)", 'ff_custom')
             save_config()
             print("\n[+] Timing settings updated.")
             pause()
