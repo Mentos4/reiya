@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.73-REI-REJOIN"
-BUILD_TIME = "2026-12-13 02:00:00 UTC"
+BUILD_VERSION = "v6.9.74-REI-REJOIN"
+BUILD_TIME = "2026-12-13 02:30:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -116,13 +116,10 @@ DEFAULT_CONFIG = {
     'ram_limit_mb': 1200,  # 0 = disabled; Option 5 -- restart a clone (Option 8 only) once its RAM exceeds this
     'maintenance_interval_hours': 3,  # 0 = disabled; Option 5 -- periodic system cache drop + clone restart
     # Graphics FastFlags (Option 5): written into each clone's own ClientAppSettings.json
-    # before every cold launch, to cut Roblox's own graphics memory use per clone. See
-    # build_fastflags() for exact flags and confidence notes.
-    'fastflags_enabled': False,
-    'ff_disable_post_effects': True,
-    'ff_texture_quality': 'Lowest',
-    'ff_force_min_graphics': True,
-    'ff_graphics_engine': 'Default',  # Default / Vulkan / OpenGL
+    # before every cold launch, to cut Roblox's own graphics memory/CPU use per clone. A
+    # single hardcoded preset per level -- not individually configurable -- see
+    # GRAPHICS_PRESETS / build_fastflags() for the exact flags and confidence notes.
+    'graphics_preset': 'Off',  # Off / Lowest / Low / Medium / High
     'ff_custom': {},  # raw FastFlag key/value passthrough -- same role as "Your own FastFlags" in PC bootstrapper apps
 }
 
@@ -178,12 +175,14 @@ def validate_config(values):
     if clean.get('game_method') not in ('all', 'each'):
         clean['game_method'] = 'all'
 
-    if clean.get('ff_texture_quality') not in ('Lowest', 'Low', 'Medium', 'High'):
-        clean['ff_texture_quality'] = 'Lowest'
-    if clean.get('ff_graphics_engine') not in ('Default', 'Vulkan', 'OpenGL'):
-        clean['ff_graphics_engine'] = 'Default'
+    if clean.get('graphics_preset') not in ('Off', 'Lowest', 'Low', 'Medium', 'High'):
+        clean['graphics_preset'] = 'Off'
     if not isinstance(clean.get('ff_custom'), dict):
         clean['ff_custom'] = {}
+    # v6.9.72 shipped individually-configurable FastFlag toggles; v6.9.74 replaced them
+    # with one hardcoded preset per level (explicit user request) -- drop the retired keys.
+    for retired in ('fastflags_enabled', 'ff_disable_post_effects', 'ff_texture_quality', 'ff_force_min_graphics', 'ff_graphics_engine'):
+        clean.pop(retired, None)
 
     # v6.8.96 shipped a 90s wait as the Unknown-rejoin default; v6.8.97 rejoins
     # immediately instead, so drop the old default that got written to disk.
@@ -634,44 +633,55 @@ def place_packages(packages):
 
 # Texture quality override: 0 (lowest) .. 3 (highest). Matches the integer scale used by
 # many published Roblox low-graphics FastFlag guides.
-TEXTURE_QUALITY_LEVELS = {'Lowest': 0, 'Low': 1, 'Medium': 2, 'High': 3}
-GRAPHICS_ENGINES = ('Default', 'Vulkan', 'OpenGL')
+# One hardcoded FastFlag bundle per level -- NOT individually configurable (explicit user
+# request: pick a preset, not a pile of toggles). 'Off' writes nothing. Each step up trades
+# some of the previous step's savings for more visual fidelity; 'Lowest' is tuned for the
+# best FPS/least resource use for an AFK/farming clone sitting in the background, not for
+# actively playing. Confidence varies by flag -- see the per-flag comments below. A flag
+# Roblox doesn't recognize on a given build is simply ignored (no crash), so a stale/wrong
+# entry degrades to a no-op rather than breaking the app.
+GRAPHICS_PRESETS = {
+    'Off': {},
+    'Lowest': {
+        'FFlagDisablePostFx': 'True',                       # no bloom/color correction/depth of field (well documented)
+        'DFIntTextureQualityOverride': '0',                 # lowest texture resolution (well documented)
+        'DFIntDebugFRMQualityLevelOverride': '1',           # pins the in-game quality slider to its lowest level -- this is
+                                                             # the single lever that cascades into fewer particles, shorter
+                                                             # view distance, simpler shadows/decals/water (no dedicated
+                                                             # "disable particles"/"disable animation" flag is verified to
+                                                             # exist, so this cascade is the actual mechanism for that)
+        'DFFlagDebugRenderForceTechnologyVoxel': 'True',    # forces the older/cheaper lighting technology (less confirmed; no-op if retired on a build)
+        'FIntFPSCap': '15',                                 # caps Roblox's own render rate -- real, widely documented; low
+                                                             # on purpose since an AFK farming clone doesn't need 60fps
+    },
+    'Low': {
+        'FFlagDisablePostFx': 'True',
+        'DFIntTextureQualityOverride': '0',
+        'DFIntDebugFRMQualityLevelOverride': '4',
+        'FIntFPSCap': '30',
+    },
+    'Medium': {
+        'DFIntTextureQualityOverride': '1',
+        'DFIntDebugFRMQualityLevelOverride': '10',
+        'FIntFPSCap': '60',
+    },
+    'High': {
+        'DFIntTextureQualityOverride': '3',
+        'DFIntDebugFRMQualityLevelOverride': '18',          # near-max quality, still pinned so it can't auto-raise further on its own
+    },
+}
 
 def build_fastflags(cfg):
-    """FastFlags to write into every clone before each cold launch (Option 5's Graphics
-    FastFlags section, config keys prefixed ff_), aimed at cutting Roblox's own graphics
-    memory footprint per clone -- the actual lever for running more clones on a RAM-limited
-    cloud phone without each one bloating on its own. Explicit user request: same "save a
-    lot of graphics memory" toggles as their PC launcher, reproduced here using Roblox's
-    own ClientAppSettings.json override mechanism (see write_client_app_settings()).
-
-    Confidence varies: `FFlagDisablePostFx` and `DFIntTextureQualityOverride` are
-    widely and consistently documented across public Roblox low-graphics FastFlag guides.
-    `DFIntDebugFRMQualityLevelOverride` and the Vulkan/OpenGL preference flags are also
-    commonly cited but less universally confirmed across Roblox builds. A flag Roblox
-    doesn't recognize on a given build is simply ignored (no crash), so a stale/wrong
-    entry here degrades to a no-op rather than breaking the app. `ff_custom` is a raw
-    passthrough for FastFlags the user has verified themselves -- same role as "Your own
-    FastFlags" in PC bootstrapper apps -- and is applied last, so it overrides any of the
-    curated flags above that repeat the same key.
-    """
-    if not cfg.get('fastflags_enabled', False):
-        return {}
-    flags = {}
-    if cfg.get('ff_disable_post_effects', True):
-        flags['FFlagDisablePostFx'] = 'True'  # no bloom/color correction/depth of field
-    quality = TEXTURE_QUALITY_LEVELS.get(cfg.get('ff_texture_quality', 'Lowest'), 0)
-    flags['DFIntTextureQualityOverride'] = str(quality)
-    if cfg.get('ff_force_min_graphics', True):
-        flags['DFIntDebugFRMQualityLevelOverride'] = '1'  # pins the in-game quality slider itself to its lowest level
-    engine = cfg.get('ff_graphics_engine', 'Default')
-    if engine == 'Vulkan':
-        flags['FFlagDebugGraphicsPreferVulkan'] = 'True'
-    elif engine == 'OpenGL':
-        flags['FFlagDebugGraphicsPreferOpenGL'] = 'True'
+    """FastFlags to write into every clone before each cold launch: the preset picked in
+    Option 5 (`graphics_preset`, see GRAPHICS_PRESETS above) via Roblox's own
+    ClientAppSettings.json override mechanism (see write_client_app_settings()), plus
+    `ff_custom` -- a raw passthrough for FastFlags the user has verified themselves, same
+    role as "Your own FastFlags" in PC bootstrapper apps -- applied last so it overrides
+    the preset on a repeated key."""
+    flags = dict(GRAPHICS_PRESETS.get(cfg.get('graphics_preset', 'Off'), {}))
     custom = cfg.get('ff_custom')
     if isinstance(custom, dict):
-        flags.update({str(k): str(v) for k, v in custom.items()})  # applied last; wins on a repeated key
+        flags.update({str(k): str(v) for k, v in custom.items()})
     return flags
 
 def write_client_app_settings(package, fastflags):
@@ -2839,14 +2849,10 @@ def interactive_menu():
             ask_bool("Auto-clear CACHE ONLY every 5 hours while Auto Rejoin runs?", 'auto_cache_clear_enabled')
             ask_bool("Clear ALL App Data on Rejoin (pm clear; may sign out accounts)?", 'clear_cache')
             ask_int("Launch Grace Period (hide Launching status after X seconds)", 'launch_grace')
-            print("\nGraphics FastFlags (written to each clone before every cold launch; lowers")
-            print("Roblox's own RAM/graphics use per clone -- same idea as the PC launcher's graphics tweaks):")
-            ask_bool("Enable graphics FastFlags?", 'fastflags_enabled')
-            ask_bool("Disable post effects (bloom/color correction)?", 'ff_disable_post_effects')
-            ask_choice("Texture quality", 'ff_texture_quality', list(TEXTURE_QUALITY_LEVELS))
-            ask_bool("Force minimum in-game graphics quality level?", 'ff_force_min_graphics')
-            ask_choice("Preferred graphics engine", 'ff_graphics_engine', list(GRAPHICS_ENGINES))
-            ask_json_dict("Your own FastFlags (raw, applied last so it overrides the above)", 'ff_custom')
+            print("\nGraphics Preset (written to each clone before every cold launch; lowers")
+            print("Roblox's own RAM/CPU/graphics use per clone -- Lowest = best FPS/least usage, for AFK farming):")
+            ask_choice("Graphics preset", 'graphics_preset', ['Off', 'Lowest', 'Low', 'Medium', 'High'])
+            ask_json_dict("Your own FastFlags (raw, applied last so it overrides the preset)", 'ff_custom')
             save_config()
             print("\n[+] Timing settings updated.")
             pause()
