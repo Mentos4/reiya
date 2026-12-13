@@ -49,7 +49,7 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.81-REI-REJOIN"
+BUILD_VERSION = "v6.9.82-REI-REJOIN"
 BUILD_TIME = "2026-12-14 01:45:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
@@ -176,7 +176,7 @@ def validate_config(values):
         clean['game_method'] = 'all'
 
     if clean.get('graphics_preset') not in ('Off', 'Lowest', 'Low', 'Medium', 'High'):
-        clean['graphics_preset'] = 'Off'
+        clean['graphics_preset'] = 'Lowest'
     if not isinstance(clean.get('ff_custom'), dict):
         clean['ff_custom'] = {}
     # v6.9.72 shipped individually-configurable FastFlag toggles; v6.9.74 replaced them
@@ -753,11 +753,146 @@ def build_fastflags(cfg):
     `ff_custom` -- a raw passthrough for FastFlags the user has verified themselves, same
     role as "Your own FastFlags" in PC bootstrapper apps -- applied last so it overrides
     the preset on a repeated key."""
-    flags = dict(GRAPHICS_PRESETS.get(cfg.get('graphics_preset', 'Off'), {}))
+    flags = dict(GRAPHICS_PRESETS.get(cfg.get('graphics_preset', 'Lowest'), {}))
     custom = cfg.get('ff_custom')
     if isinstance(custom, dict):
         flags.update({str(k): str(v) for k, v in custom.items()})
     return flags
+
+# FastFlags cannot remove particles, effects or animations, so the Lowest preset also drops
+# this script into the clone executor's autoexec folder; it runs on every game join.
+LOWGFX_LUA = r"""-- REI REJOIN low graphics. Client-side visuals only; written by the Lowest preset.
+if not game:IsLoaded() then game.Loaded:Wait() end
+local env = (getgenv and getgenv()) or _G
+if env.REI_LOWGFX then return end
+env.REI_LOWGFX = true
+
+local FPS_CAP = 15
+local VIEW_DISTANCE = 200   -- parts farther than this (studs) are not drawn
+local BLACK_SCREEN = false  -- true = no 3D drawing at all
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local me = Players.LocalPlayer
+
+local capped = type(setfpscap) == "function" and pcall(setfpscap, FPS_CAP)
+if BLACK_SCREEN then pcall(RunService.Set3dRenderingEnabled, RunService, false) end
+
+local REMOVE = { "ParticleEmitter", "Trail", "Beam", "Smoke", "Fire", "Sparkles", "Explosion",
+    "PostEffect", "Atmosphere", "Clouds", "Sky", "Decal", "SurfaceAppearance", "Highlight",
+    "MaterialVariant", "Shirt", "Pants", "ShirtGraphic" }
+local removed, stopped, parts, hidden = 0, 0, {}, {}
+
+local function mine(inst)
+    local char = me.Character
+    return char ~= nil and inst:IsDescendantOf(char)
+end
+
+local function quiet(animator)
+    local function stop(track)
+        if not mine(animator) then track:Stop(0); stopped += 1 end
+    end
+    animator.AnimationPlayed:Connect(stop)
+    if not mine(animator) then
+        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do stop(track) end
+    end
+end
+
+local function clean(inst)
+    pcall(function()
+        for _, class in ipairs(REMOVE) do
+            if inst:IsA(class) then inst:Destroy(); removed += 1; return end
+        end
+        if inst:IsA("Animator") then
+            quiet(inst)
+        elseif inst:IsA("SpecialMesh") then
+            inst.TextureId = ""
+        elseif inst:IsA("BasePart") and not inst:IsA("Terrain") then
+            inst.CastShadow = false
+            inst.Reflectance = 0
+            -- not on your own character: material changes its physics
+            if not mine(inst) then
+                inst.MaterialVariant = ""
+                inst.Material = Enum.Material.SmoothPlastic
+            end
+            if inst:IsA("MeshPart") then inst.TextureID = "" end
+            -- studs/inlets are surface types, not materials
+            if not inst:IsA("MeshPart") then
+                for _, side in ipairs({ "Top", "Bottom", "Left", "Right", "Front", "Back" }) do
+                    pcall(function() inst[side .. "Surface"] = Enum.SurfaceType.Smooth end)
+                end
+            end
+            if inst:IsA("UnionOperation") then inst.UsePartColor = true end
+            table.insert(parts, inst)
+        end
+    end)
+end
+
+pcall(function()
+    Lighting.GlobalShadows = false
+    local terrain = workspace.Terrain
+    terrain.WaterWaveSize, terrain.WaterWaveSpeed, terrain.WaterReflectance = 0, 0, 0
+    if sethiddenproperty then sethiddenproperty(terrain, "Decoration", false) end
+end)
+
+for _, root in ipairs({ workspace, Lighting, game:GetService("MaterialService") }) do
+    root.DescendantAdded:Connect(function(inst) task.defer(clean, inst) end)
+    for i, inst in ipairs(root:GetDescendants()) do
+        clean(inst)
+        if i % 1000 == 0 then task.wait() end
+    end
+end
+
+-- Short view distance: hide far parts, a batch per frame.
+local reported = false
+while true do
+    local camera = workspace.CurrentCamera
+    local origin = camera and camera.Focus.Position
+    local i, seen = #parts, 0
+    while origin and i > 0 do
+        local part = parts[i]
+        if part and part.Parent then
+            local far = (part.Position - origin).Magnitude - part.Size.Magnitude / 2 > VIEW_DISTANCE
+                and not mine(part)
+            if far ~= (hidden[part] == true) then
+                part.LocalTransparencyModifier = far and 1 or 0
+                hidden[part] = far or nil
+            end
+        else
+            if part then hidden[part] = nil end
+            parts[i] = parts[#parts]
+            parts[#parts] = nil
+        end
+        i -= 1
+        seen += 1
+        if seen % 1500 == 0 then task.wait(); i = math.min(i, #parts) end
+    end
+    if not reported and writefile then
+        reported = true
+        local n = 0
+        for _ in pairs(hidden) do n += 1 end
+        pcall(writefile, "rei_lowgfx_status.txt", string.format(
+            "removed=%d animations_stopped=%d parts=%d hidden=%d fps_capped=%s",
+            removed, stopped, #parts, n, tostring(capped)))
+    end
+    task.wait(2)
+end
+"""
+LOWGFX_DIRS = ('/sdcard/Arceus X/Autoexec', '/sdcard/Delta/Autoexecute')
+
+def sync_lowgfx_script(enabled):
+    """Install LOWGFX_LUA into every executor autoexec folder that exists, or remove it."""
+    payload = base64.b64encode(LOWGFX_LUA.encode('ascii')).decode('ascii')
+    for directory in LOWGFX_DIRS:
+        target = f'"{directory}/rei_lowgfx.txt"'
+        action = f'echo {payload} | base64 -d > {target}' if enabled else f'rm -f {target}'
+        run_cmd(f"su -c '[ ! -d \"{directory}\" ] || {action}'", timeout=6)
+
+def apply_graphics(package, cfg):
+    """Everything the graphics preset needs on disk before `package` cold-starts."""
+    sync_lowgfx_script(cfg.get('graphics_preset', 'Lowest') == 'Lowest')
+    write_client_app_settings(package, build_fastflags(cfg))
 
 def write_client_app_settings(package, fastflags):
     """Write `fastflags` as Roblox's own ClientAppSettings.json override file inside the
@@ -1531,7 +1666,7 @@ def launch_packages_in_order(packages, cfg, stop_event=None):
             hold_landscape()  # start re-asserting now, not after dispatch (see _loop's launch())
         if cfg.get('auto_sort', True):  # a window that STARTS now opens already in its slot
             place_package(pkg, packages)
-        write_client_app_settings(pkg, build_fastflags(cfg))
+        apply_graphics(pkg, cfg)
         outcome = launch_game(pkg, gid)
         next_launch_at = time.monotonic() + CLONE_LAUNCH_DELAY_SECONDS
         attempted.add(pkg)
@@ -2014,7 +2149,7 @@ def cold_restart_package(package, packages, cfg):
         hold_landscape()
     if cfg.get('auto_sort', True):
         place_package(package, packages)
-    write_client_app_settings(package, build_fastflags(cfg))
+    apply_graphics(package, cfg)
     return launch_game(package, _resolve_package_game_id(package, cfg))
 
 class MaintenanceThread(threading.Thread):
@@ -2483,7 +2618,7 @@ class TerminalRejoinLoop:
                 if auto_sort and cold:  # a process about to START opens in its slot
                     place_package(pkg, packages)
                 if cold:  # FastFlags apply only once, read at process start
-                    write_client_app_settings(pkg, build_fastflags(cfg))
+                    apply_graphics(pkg, cfg)
                 ok = launch_game(pkg, _resolve_package_game_id(pkg, cfg), prefer=prefer)
                 # Cooldown/grace start after dispatch finishes, not before slow su calls.
                 completed = time.time()
