@@ -14,21 +14,18 @@ echo "========================================"
 echo " REI REJOIN VISIBLE AUTO-LAUNCHER"
 echo "========================================"
 
-# Termux's on-screen keyboard auto-popping up over the dashboard on every launch was an
-# explicit user complaint ("the keyboard ui... is so bad"). hide-soft-keyboard-on-startup
-# is a real Termux property for exactly this -- it only stops the keyboard from
-# auto-showing when a new session starts; tapping the terminal still brings it back
-# whenever text entry (a config prompt, etc.) is actually needed.
+# Previously auto-set `hide-soft-keyboard-on-startup = true` here (user request after "the
+# keyboard ui... is so bad"), but it didn't actually stop the keyboard from popping up in
+# practice (Termux only honors that property on a genuinely new session, not on resuming an
+# already-open one), and the user asked to drop the feature entirely. Only remove the EXACT
+# line this script itself added -- never a different value the user may have set by hand --
+# so a device this already ran on goes back to Termux's normal auto-show behavior, and don't
+# touch termux.properties again going forward.
 PROP_FILE="$HOME/.termux/termux.properties"
-mkdir -p "$HOME/.termux"
-if [ -f "$PROP_FILE" ] && grep -q '^hide-soft-keyboard-on-startup' "$PROP_FILE"; then
-    : # user already has their own explicit setting; leave it alone
-elif [ -f "$PROP_FILE" ] && grep -q '^# *hide-soft-keyboard-on-startup' "$PROP_FILE"; then
-    sed -i 's/^# *hide-soft-keyboard-on-startup.*/hide-soft-keyboard-on-startup = true/' "$PROP_FILE"
-else
-    echo "hide-soft-keyboard-on-startup = true" >> "$PROP_FILE"
+if [ -f "$PROP_FILE" ] && grep -q '^hide-soft-keyboard-on-startup *= *true$' "$PROP_FILE"; then
+    sed -i '/^hide-soft-keyboard-on-startup *= *true$/d' "$PROP_FILE"
+    command -v termux-reload-settings >/dev/null 2>&1 && termux-reload-settings
 fi
-command -v termux-reload-settings >/dev/null 2>&1 && termux-reload-settings
 
 echo "[1/4] Checking Termux dependencies..."
 unset LD_LIBRARY_PATH
@@ -52,14 +49,20 @@ fi
 # itself (Play Store, F-Droid, ...), so it very likely fails here with
 # INSTALL_FAILED_SHARED_USER_INCOMPATIBLE on a Play-Store Termux -- that's expected, not a
 # bug, and Option 13 already explains the manual fallback when the app isn't present.
-# A marker file after the FIRST attempt (success or fail) stops this from re-running the
-# GitHub API lookup + multi-MB APK download + root install EVERY single run forever --
-# without it, a permanent signing-key mismatch made every run of this script slow (real bug
-# found live: the user reported Termux feeling laggy on every run). `timeout` also bounds the
-# root install call itself, since some cloud phones hang su/root calls made from inside
-# Termux's own process indefinitely (observed live on another device) instead of failing fast.
+# A marker file is set only after an actual install ATTEMPT (not just a skip) so this never
+# repeats the GitHub API lookup + multi-MB APK download + root install on every single run
+# forever -- without it, a permanent signing-key mismatch made every run of this script slow
+# (real bug found live: the user reported Termux feeling laggy on every run). `timeout` also
+# bounds the root install call itself, since some cloud phones hang su/root calls made from
+# inside Termux's own process indefinitely (observed live on another device) instead of
+# failing fast.
 TERMUX_API_MARKER="$HOME/.termux/.reiya_termux_api_attempted"
-if [ ! -f "$TERMUX_API_MARKER" ] && ! pm list packages 2>/dev/null | grep -q com.termux.api; then
+if pm list packages 2>/dev/null | grep -q com.termux.api; then
+    : # already installed -- nothing to do, checked fresh every run (cheap, no network/root)
+elif [ -f "$TERMUX_API_MARKER" ]; then
+    : # not installed, but already tried once and it failed -- don't keep retrying the slow
+      # network+root path every run; delete $TERMUX_API_MARKER to retry
+else
     echo "    Installing the Termux:API app (needed for Option 13's file Browse)..."
     REL_URL=$(curl -sL --max-time 10 "https://api.github.com/repos/termux/termux-api/releases/latest" \
         | grep -o '"browser_download_url": *"[^"]*\.apk"' | head -1 | cut -d'"' -f4)
@@ -71,6 +74,7 @@ if [ ! -f "$TERMUX_API_MARKER" ] && ! pm list packages 2>/dev/null | grep -q com
         else
             INSTALL_OUT=$(su -c "pm install -r '$APK'" 2>&1)
         fi
+        rm -f "$APK"
         if echo "$INSTALL_OUT" | grep -qi success; then
             echo "    Installed."
         else
@@ -79,9 +83,10 @@ if [ ! -f "$TERMUX_API_MARKER" ] && ! pm list packages 2>/dev/null | grep -q com
             echo "    Termux itself (Play Store, F-Droid, etc.) instead. This won't be retried"
             echo "    automatically again; delete $TERMUX_API_MARKER to retry."
         fi
-        rm -f "$APK"
+        touch "$TERMUX_API_MARKER"
     fi
-    touch "$TERMUX_API_MARKER"
+    # REL_URL empty (e.g. a transient GitHub API hiccup) means no real attempt was made --
+    # don't set the marker, so a genuine network blip can still retry next run
 fi
 
 if ! curl --version >/dev/null 2>&1; then
