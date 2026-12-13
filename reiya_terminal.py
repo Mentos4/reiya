@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.72-REI-REJOIN"
-BUILD_TIME = "2026-12-13 01:40:00 UTC"
+BUILD_VERSION = "v6.9.73-REI-REJOIN"
+BUILD_TIME = "2026-12-13 02:00:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -569,10 +569,13 @@ def get_title_bar_height():
     return _title_bar_px
 
 def window_slots(count, width, height, title_h):
-    """Game-surface rects (x, y, w, h), one per window, packed against the TOP-RIGHT corner:
-    window 1 in the corner, the next ones to its left, then a new row below. The slot size
-    starts at CORNER_WIDTH_FRAC of the screen and shrinks until all `count` windows fit
-    without overlapping each other or leaving the screen."""
+    """Game-surface rects (x, y, w, h), one per window. Placement order (explicit user
+    request): window 1 bottom-right, window 2 top-right (same column), window 3 the
+    bottom of the next column to its left ("bottom-center"), window 4 the top of that
+    column ("top-center"), and so on leftward column by column, bottom slot before top
+    slot in each. The slot size starts at CORNER_WIDTH_FRAC of the screen and shrinks
+    (adding more rows/columns) until all `count` windows fit without overlapping each
+    other or leaving the screen."""
     usable = height - STATUS_BAR_H
     frac = CORNER_WIDTH_FRAC
     while True:
@@ -584,8 +587,14 @@ def window_slots(count, width, height, title_h):
             break
         frac -= 0.02
     cols, rows = max(1, cols), max(1, rows)
-    return [(max(0, width - (i % cols + 1) * w), STATUS_BAR_H + (i // cols) * cell_h + title_h, w, h)
-            for i in range(count)]
+    slots = []
+    for i in range(count):
+        col, row_in_col = divmod(i, rows)
+        col = min(col, cols - 1)  # clamp instead of running off the left edge if MIN_WIDTH_FRAC still couldn't fit everyone
+        x = max(0, width - (col + 1) * w)
+        y = STATUS_BAR_H + (rows - 1 - row_in_col) * cell_h + title_h  # row_in_col 0 = bottom of this column
+        slots.append((x, y, w, h))
+    return slots
 
 def set_window_prefs(package, rect):
     """Write the grid cell into the clone's App Cloner floating-window prefs (left/top/right/
