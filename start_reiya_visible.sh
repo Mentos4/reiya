@@ -52,21 +52,36 @@ fi
 # itself (Play Store, F-Droid, ...), so it very likely fails here with
 # INSTALL_FAILED_SHARED_USER_INCOMPATIBLE on a Play-Store Termux -- that's expected, not a
 # bug, and Option 13 already explains the manual fallback when the app isn't present.
-if ! pm list packages 2>/dev/null | grep -q com.termux.api; then
+# A marker file after the FIRST attempt (success or fail) stops this from re-running the
+# GitHub API lookup + multi-MB APK download + root install EVERY single run forever --
+# without it, a permanent signing-key mismatch made every run of this script slow (real bug
+# found live: the user reported Termux feeling laggy on every run). `timeout` also bounds the
+# root install call itself, since some cloud phones hang su/root calls made from inside
+# Termux's own process indefinitely (observed live on another device) instead of failing fast.
+TERMUX_API_MARKER="$HOME/.termux/.reiya_termux_api_attempted"
+if [ ! -f "$TERMUX_API_MARKER" ] && ! pm list packages 2>/dev/null | grep -q com.termux.api; then
     echo "    Installing the Termux:API app (needed for Option 13's file Browse)..."
-    REL_URL=$(curl -sL "https://api.github.com/repos/termux/termux-api/releases/latest" \
+    REL_URL=$(curl -sL --max-time 10 "https://api.github.com/repos/termux/termux-api/releases/latest" \
         | grep -o '"browser_download_url": *"[^"]*\.apk"' | head -1 | cut -d'"' -f4)
     if [ -n "$REL_URL" ]; then
         APK="$PREFIX/tmp/termux-api.apk"
-        curl -sL "$REL_URL" -o "$APK"
-        if su -c "pm install -r '$APK'" 2>&1 | grep -qi success; then
+        curl -sL --max-time 30 "$REL_URL" -o "$APK"
+        if command -v timeout >/dev/null 2>&1; then
+            INSTALL_OUT=$(timeout 20 su -c "pm install -r '$APK'" 2>&1)
+        else
+            INSTALL_OUT=$(su -c "pm install -r '$APK'" 2>&1)
+        fi
+        if echo "$INSTALL_OUT" | grep -qi success; then
             echo "    Installed."
         else
             echo "    Could not auto-install it (signing-key mismatch with your Termux install is"
             echo "    the common cause) -- install 'Termux:API' manually from the same source as"
-            echo "    Termux itself (Play Store, F-Droid, etc.) instead."
+            echo "    Termux itself (Play Store, F-Droid, etc.) instead. This won't be retried"
+            echo "    automatically again; delete $TERMUX_API_MARKER to retry."
         fi
+        rm -f "$APK"
     fi
+    touch "$TERMUX_API_MARKER"
 fi
 
 if ! curl --version >/dev/null 2>&1; then
