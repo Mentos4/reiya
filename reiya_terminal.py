@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.74-REI-REJOIN"
-BUILD_TIME = "2026-12-13 02:30:00 UTC"
+BUILD_VERSION = "v6.9.75-REI-REJOIN"
+BUILD_TIME = "2026-12-13 02:45:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -113,7 +113,7 @@ DEFAULT_CONFIG = {
     # run once (it needs the ~/storage/shared symlink — scoped storage blocks a bare path
     # read even with the permission granted).
     'login_cookies_path': os.path.join(os.path.expanduser('~'), 'login_cookies.txt'),
-    'ram_limit_mb': 1200,  # 0 = disabled; Option 5 -- restart a clone (Option 8 only) once its RAM exceeds this
+    'ram_limit_mb': 1500,  # 0 = disabled; Option 5 -- send a trim-memory hint (never restart) once a clone's RAM exceeds this
     'maintenance_interval_hours': 3,  # 0 = disabled; Option 5 -- periodic system cache drop + clone restart
     # Graphics FastFlags (Option 5): written into each clone's own ClientAppSettings.json
     # before every cold launch, to cut Roblox's own graphics memory/CPU use per clone. A
@@ -745,6 +745,17 @@ def kill_single_pid(package, timeout=4):
     if pid:
         run_cmd(f"su -c 'kill -9 {pid}'", timeout=timeout)
     return bool(pid)
+
+def send_trim_memory(package, level='COMPLETE'):
+    """Best-effort: ask Android to deliver onTrimMemory(level) to `package` -- a hint to
+    free cached/non-essential memory WITHOUT killing or restarting it, the only lever
+    Android exposes for reducing another app's RAM from outside short of killing it.
+    Explicit user request: never restart a clone for RAM alone anymore, just ask it to
+    trim in place. Not guaranteed: Roblox may free a little, a lot, or nothing, and there
+    is no way to force an exact target from here. 'COMPLETE' is the strongest hint level
+    (normally delivered to a process about to be killed) -- used here because the goal is
+    maximum reduction, not matching the clone's actual lifecycle state."""
+    run_cmd(f"su -c 'am send-trim-memory {package} {level}'", timeout=5)
 
 _private_share_urls = {}  # (package, share code) -> (monotonic expiry, resolved URLs)
 
@@ -2343,14 +2354,16 @@ class TerminalRejoinLoop:
         auto_sort    = cfg.get('auto_sort', True)
         poll         = min(float(cfg.get('check_interval', 2)), 5)
         auto_clear   = cfg.get('clear_cache', False)
-        ram_limit    = float(cfg.get('ram_limit_mb', 0) or 0)  # 0 = disabled
+        ram_limit    = float(cfg.get('ram_limit_mb', 0) or 0)  # 0 = disabled; trim-memory hint threshold, never restarts
         WINDOW_CHECK = 5    # seconds between activity dumps
         LOG_CHECK    = 8    # seconds between log scans while in a game
         FAST_CHECK   = 3    # ...and while not in a game, so a stuck home page is caught quickly
+        RAM_TRIM_COOLDOWN = 300  # seconds between trim-memory hints to the same clone
         # attempts: launches since last healthy; next: earliest next rejoin;
         # missed: consecutive checks with no live window; log_at: last log scan;
-        # state: last Roblox log state; relinks: game links re-sent since the last healthy state
-        state = {pkg: {'attempts': 0, 'next': 0.0, 'missed': 0, 'log_at': 0.0, 'state': 'loading', 'relinks': 0, 'slot_bad': False, 'ram_bad': False} for pkg in packages}
+        # state: last Roblox log state; relinks: game links re-sent since the last healthy state;
+        # last_trim: last trim-memory hint sent for the RAM ceiling (throttle, never a restart)
+        state = {pkg: {'attempts': 0, 'next': 0.0, 'missed': 0, 'log_at': 0.0, 'state': 'loading', 'relinks': 0, 'slot_bad': False, 'last_trim': 0.0} for pkg in packages}
         last_window_check = 0.0
         next_launch_at = 0.0  # monotonic deadline shared by all initial/rejoin dispatches
         def launch(pkg, reason, prefer='component', cold=False):
@@ -2470,11 +2483,17 @@ class TerminalRejoinLoop:
                         # other rejoin reason, so this can't spin into a tight restart loop.
                         st['slot_bad'] = bool(auto_sort and settled and not gone
                                               and pkg in running and not window_slot_ok(pkg, packages))
-                        # Configurable per-app RAM ceiling (Option 5, 0 = disabled). AppRamThread
-                        # samples ram_mb independently of this cycle, so just read its last value.
+                        # Configurable per-app RAM ceiling (Option 5, 0 = disabled). Explicit user
+                        # request: NEVER kill/restart for RAM alone -- just ask Android to trim the
+                        # clone's own cached memory in place (send_trim_memory()), throttled so a
+                        # clone sitting above the ceiling doesn't get re-hinted every single cycle.
                         ram_mb = self.status.get(pkg, {}).get('ram_mb')
-                        st['ram_bad'] = bool(ram_limit > 0 and settled and not gone
-                                             and pkg in running and ram_mb is not None and ram_mb > ram_limit)
+                        if (ram_limit > 0 and settled and not gone and pkg in running
+                                and ram_mb is not None and ram_mb > ram_limit
+                                and now - st.get('last_trim', 0) >= RAM_TRIM_COOLDOWN):
+                            send_trim_memory(pkg)
+                            st['last_trim'] = now
+                            self.log(f"[{pkg}] RAM {ram_mb:.0f}MB > {ram_limit:.0f}MB; sent trim-memory hint (best-effort, no restart)")
 
                 for pkg in packages:
                     if stop_event.is_set():
@@ -2482,21 +2501,19 @@ class TerminalRejoinLoop:
                     st = state[pkg]
                     window_closed = pkg in running and st['missed'] >= 2
                     slot_bad = pkg in running and not window_closed and st['slot_bad']
-                    ram_bad = pkg in running and not window_closed and not slot_bad and st['ram_bad']
 
-                    if pkg not in running or window_closed or slot_bad or ram_bad:
+                    if pkg not in running or window_closed or slot_bad:
                         reason = ('Window closed' if window_closed else
                                   'Misplaced window; re-sorting' if slot_bad else
-                                  f"RAM limit exceeded ({self.status.get(pkg, {}).get('ram_mb', 0):.0f}MB > {ram_limit:.0f}MB)" if ram_bad else
                                   'Process not running')
                         if retry_ready(pkg, now, reason):
                             self.set_status(pkg, 'Rejoining', attempts=st['attempts'] + 1)
-                            if slot_bad or ram_bad:
+                            if slot_bad:
                                 kill_single_pid(pkg)  # must actually stop it first: place_package() only takes effect on the NEXT cold start
                                 time.sleep(2)
                             if auto_clear:  # user opted in: wipes app data, which also stops the app
                                 clear_app_cache(pkg)
-                            launch(pkg, f"Rejoin attempt {st['attempts'] + 1}/{retry_limit} ({reason})", cold=(pkg not in running or slot_bad or ram_bad))
+                            launch(pkg, f"Rejoin attempt {st['attempts'] + 1}/{retry_limit} ({reason})", cold=(pkg not in running or slot_bad))
                         continue
 
                     # Process and window are alive.
@@ -2844,7 +2861,7 @@ def interactive_menu():
             ask_int("Retry Batch Delay seconds", 'retry_delay')
             ask_int("Minimum Rejoin Cooldown seconds", 'rejoin_cooldown')
             ask_int("Per-App RAM Refresh seconds", 'app_ram_refresh_interval')
-            ask_int("RAM limit MB per app (0 = disabled; restart it once exceeded)", 'ram_limit_mb')
+            ask_int("RAM trim-memory hint MB per app (0 = disabled; asks it to free cached RAM in place, never restarts)", 'ram_limit_mb')
             ask_int("Scheduled maintenance every X hours (0 = disabled; drops system caches + restarts every app)", 'maintenance_interval_hours')
             ask_bool("Auto-clear CACHE ONLY every 5 hours while Auto Rejoin runs?", 'auto_cache_clear_enabled')
             ask_bool("Clear ALL App Data on Rejoin (pm clear; may sign out accounts)?", 'clear_cache')
