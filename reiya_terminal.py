@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.68-REI-REJOIN"
-BUILD_TIME = "2026-12-13 00:15:00 UTC"
+BUILD_VERSION = "v6.9.69-REI-REJOIN"
+BUILD_TIME = "2026-12-13 00:40:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -114,6 +114,7 @@ DEFAULT_CONFIG = {
     # read even with the permission granted).
     'login_cookies_path': os.path.join(os.path.expanduser('~'), 'login_cookies.txt'),
     'ram_limit_mb': 0,  # 0 = disabled; Option 5 -- restart a clone (Option 8 only) once its RAM exceeds this
+    'maintenance_interval_hours': 0,  # 0 = disabled; Option 5 -- periodic system cache drop + clone restart
 }
 
 # Global config state
@@ -138,6 +139,7 @@ _CONFIG_RANGES = {
     'retry_count': (1, 100),
     'unknown_stall_seconds': (0.0, 3600.0),
     'ram_limit_mb': (0, 32000),
+    'maintenance_interval_hours': (0, 168),
 }
 
 def validate_config(values):
@@ -1780,6 +1782,70 @@ class CacheClearThread(threading.Thread):
             if self.stop_event.wait(0.1):
                 return
 
+def drop_system_caches():
+    """Best-effort: free cached/buffered system RAM without touching any running process.
+    Needs root; a failure here is never fatal, just skipped."""
+    run_cmd("su -c 'sync; echo 3 > /proc/sys/vm/drop_caches'", timeout=10)
+
+def cold_restart_package(package, packages, cfg):
+    """Stop then cold-launch one package the exact same way every other cold start in this
+    script does (landscape lock/hold first if enabled, slot placement if enabled, then the
+    real join intent) -- used by MaintenanceThread so a scheduled restart lands sorted and
+    in landscape too, not just _loop()'s own rejoin path."""
+    if cfg.get('force_landscape', True):
+        force_landscape(force=True)
+        hold_landscape()
+    if cfg.get('auto_sort', True):
+        place_package(package, packages)
+    return launch_game(package, _resolve_package_game_id(package, cfg))
+
+class MaintenanceThread(threading.Thread):
+    """Optional periodic RAM/CPU cleanup (Option 5, 'maintenance_interval_hours', 0 =
+    disabled): every configured interval, drop cached system RAM and cold-restart every
+    selected clone (kill_single_pid(), never am force-stop, then a normal cold launch) so
+    each app's own accumulated memory/CPU drift resets too -- explicit user request to keep
+    a long farming session smooth, without ever rebooting the whole cloud phone (far more
+    disruptive and not reliably recoverable across cloud phone platforms, see CLAUDE.md)."""
+    def __init__(self, packages, cfg, stop_event, log_fn):
+        super().__init__(daemon=True)
+        self.packages = list(dict.fromkeys(p for p in packages if valid_pkg(p)))
+        self.cfg = cfg
+        self.interval = max(1.0, float(cfg.get('maintenance_interval_hours', 6)) * 3600)
+        self.stop_event = stop_event
+        self.log_fn = log_fn
+
+    def run(self):
+        deadline = time.monotonic() + self.interval
+        while not self.stop_event.wait(max(0.0, deadline - time.monotonic())):
+            self.run_once()
+            # Schedule from completion so slow restarts never create catch-up bursts.
+            deadline = time.monotonic() + self.interval
+
+    def run_once(self):
+        if self.stop_event.is_set():
+            return
+        self.log_fn(f'Scheduled maintenance: dropping system caches and restarting {len(self.packages)} app(s)')
+        drop_system_caches()
+        for package in self.packages:
+            while not self.stop_event.is_set():
+                if _APP_CONTROL_LOCK.acquire(timeout=0.5):
+                    break
+            else:
+                return
+            try:
+                if self.stop_event.is_set():
+                    return
+                kill_single_pid(package)
+                time.sleep(2)
+                ok = cold_restart_package(package, self.packages, self.cfg)
+                self.log_fn(f"[{package}] Scheduled restart: {'accepted' if ok else 'failed'}")
+            except Exception as exc:
+                self.log_fn(f'[{package}] Scheduled maintenance error: {exc}')
+            finally:
+                _APP_CONTROL_LOCK.release()
+            if self.stop_event.wait(0.1):
+                return
+
 
 # ==============================================================================
 # 4. AUTO REJOIN MONITORING LOOP & LIVE DASHBOARD
@@ -1795,6 +1861,7 @@ class TerminalRejoinLoop:
         self.webhook_thread = None
         self.app_ram_thread = None
         self.cache_clear_thread = None
+        self.maintenance_thread = None
         self.recent_logs = []
         self.stop_event = None
         self.state_lock = threading.RLock()
@@ -1828,7 +1895,8 @@ class TerminalRejoinLoop:
 
     def start(self, cfg):
         if (self.running or (self.thread and self.thread.is_alive())
-                or (self.cache_clear_thread and self.cache_clear_thread.is_alive())):
+                or (self.cache_clear_thread and self.cache_clear_thread.is_alive())
+                or (self.maintenance_thread and self.maintenance_thread.is_alive())):
             print("[!] Auto rejoin is already running.")
             return False
 
@@ -1867,6 +1935,11 @@ class TerminalRejoinLoop:
             self.cache_clear_thread = CacheClearThread(packages, self.stop_event, self.log)
             self.cache_clear_thread.start()
             self.log('Cache-only cleanup enabled: selected apps every 5 hours; no app data wipe')
+        hours = float(cfg.get('maintenance_interval_hours', 0) or 0)
+        if hours > 0:
+            self.maintenance_thread = MaintenanceThread(packages, dict(cfg), self.stop_event, self.log)
+            self.maintenance_thread.start()
+            self.log(f'Scheduled maintenance enabled: cache drop + app restart every {hours:g}h')
         return True
 
     def stop(self):
@@ -1878,6 +1951,11 @@ class TerminalRejoinLoop:
                 self.cache_clear_thread.join(timeout=16)
             if not self.cache_clear_thread.is_alive():
                 self.cache_clear_thread = None
+        if self.maintenance_thread:
+            if self.maintenance_thread is not threading.current_thread():
+                self.maintenance_thread.join(timeout=16)
+            if not self.maintenance_thread.is_alive():
+                self.maintenance_thread = None
         if self.webhook_thread:
             self.webhook_thread.stop()
             if self.webhook_thread is not threading.current_thread():
@@ -2627,6 +2705,7 @@ def interactive_menu():
             ask_int("Minimum Rejoin Cooldown seconds", 'rejoin_cooldown')
             ask_int("Per-App RAM Refresh seconds", 'app_ram_refresh_interval')
             ask_int("RAM limit MB per app (0 = disabled; restart it once exceeded)", 'ram_limit_mb')
+            ask_int("Scheduled maintenance every X hours (0 = disabled; drops system caches + restarts every app)", 'maintenance_interval_hours')
             ask_bool("Auto-clear CACHE ONLY every 5 hours while Auto Rejoin runs?", 'auto_cache_clear_enabled')
             ask_bool("Clear ALL App Data on Rejoin (pm clear; may sign out accounts)?", 'clear_cache')
             ask_int("Launch Grace Period (hide Launching status after X seconds)", 'launch_grace')
