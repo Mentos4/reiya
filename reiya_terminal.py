@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.69-REI-REJOIN"
-BUILD_TIME = "2026-12-13 00:40:00 UTC"
+BUILD_VERSION = "v6.9.70-REI-REJOIN"
+BUILD_TIME = "2026-12-13 00:50:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -113,8 +113,8 @@ DEFAULT_CONFIG = {
     # run once (it needs the ~/storage/shared symlink — scoped storage blocks a bare path
     # read even with the permission granted).
     'login_cookies_path': os.path.join(os.path.expanduser('~'), 'login_cookies.txt'),
-    'ram_limit_mb': 0,  # 0 = disabled; Option 5 -- restart a clone (Option 8 only) once its RAM exceeds this
-    'maintenance_interval_hours': 0,  # 0 = disabled; Option 5 -- periodic system cache drop + clone restart
+    'ram_limit_mb': 1200,  # 0 = disabled; Option 5 -- restart a clone (Option 8 only) once its RAM exceeds this
+    'maintenance_interval_hours': 3,  # 0 = disabled; Option 5 -- periodic system cache drop + clone restart
 }
 
 # Global config state
