@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.67-REI-REJOIN"
-BUILD_TIME = "2026-12-12 22:00:00 UTC"
+BUILD_VERSION = "v6.9.68-REI-REJOIN"
+BUILD_TIME = "2026-12-13 00:15:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -113,6 +113,7 @@ DEFAULT_CONFIG = {
     # run once (it needs the ~/storage/shared symlink — scoped storage blocks a bare path
     # read even with the permission granted).
     'login_cookies_path': os.path.join(os.path.expanduser('~'), 'login_cookies.txt'),
+    'ram_limit_mb': 0,  # 0 = disabled; Option 5 -- restart a clone (Option 8 only) once its RAM exceeds this
 }
 
 # Global config state
@@ -136,6 +137,7 @@ _CONFIG_RANGES = {
     'dashboard_width': (30, 300),
     'retry_count': (1, 100),
     'unknown_stall_seconds': (0.0, 3600.0),
+    'ram_limit_mb': (0, 32000),
 }
 
 def validate_config(values):
@@ -2151,13 +2153,14 @@ class TerminalRejoinLoop:
         auto_sort    = cfg.get('auto_sort', True)
         poll         = min(float(cfg.get('check_interval', 2)), 5)
         auto_clear   = cfg.get('clear_cache', False)
+        ram_limit    = float(cfg.get('ram_limit_mb', 0) or 0)  # 0 = disabled
         WINDOW_CHECK = 5    # seconds between activity dumps
         LOG_CHECK    = 8    # seconds between log scans while in a game
         FAST_CHECK   = 3    # ...and while not in a game, so a stuck home page is caught quickly
         # attempts: launches since last healthy; next: earliest next rejoin;
         # missed: consecutive checks with no live window; log_at: last log scan;
         # state: last Roblox log state; relinks: game links re-sent since the last healthy state
-        state = {pkg: {'attempts': 0, 'next': 0.0, 'missed': 0, 'log_at': 0.0, 'state': 'loading', 'relinks': 0, 'slot_bad': False} for pkg in packages}
+        state = {pkg: {'attempts': 0, 'next': 0.0, 'missed': 0, 'log_at': 0.0, 'state': 'loading', 'relinks': 0, 'slot_bad': False, 'ram_bad': False} for pkg in packages}
         last_window_check = 0.0
         next_launch_at = 0.0  # monotonic deadline shared by all initial/rejoin dispatches
         def launch(pkg, reason, prefer='component', cold=False):
@@ -2275,6 +2278,11 @@ class TerminalRejoinLoop:
                         # other rejoin reason, so this can't spin into a tight restart loop.
                         st['slot_bad'] = bool(auto_sort and settled and not gone
                                               and pkg in running and not window_slot_ok(pkg, packages))
+                        # Configurable per-app RAM ceiling (Option 5, 0 = disabled). AppRamThread
+                        # samples ram_mb independently of this cycle, so just read its last value.
+                        ram_mb = self.status.get(pkg, {}).get('ram_mb')
+                        st['ram_bad'] = bool(ram_limit > 0 and settled and not gone
+                                             and pkg in running and ram_mb is not None and ram_mb > ram_limit)
 
                 for pkg in packages:
                     if stop_event.is_set():
@@ -2282,17 +2290,21 @@ class TerminalRejoinLoop:
                     st = state[pkg]
                     window_closed = pkg in running and st['missed'] >= 2
                     slot_bad = pkg in running and not window_closed and st['slot_bad']
+                    ram_bad = pkg in running and not window_closed and not slot_bad and st['ram_bad']
 
-                    if pkg not in running or window_closed or slot_bad:
-                        reason = 'Window closed' if window_closed else ('Misplaced window; re-sorting' if slot_bad else 'Process not running')
+                    if pkg not in running or window_closed or slot_bad or ram_bad:
+                        reason = ('Window closed' if window_closed else
+                                  'Misplaced window; re-sorting' if slot_bad else
+                                  f"RAM limit exceeded ({self.status.get(pkg, {}).get('ram_mb', 0):.0f}MB > {ram_limit:.0f}MB)" if ram_bad else
+                                  'Process not running')
                         if retry_ready(pkg, now, reason):
                             self.set_status(pkg, 'Rejoining', attempts=st['attempts'] + 1)
-                            if slot_bad:
+                            if slot_bad or ram_bad:
                                 kill_single_pid(pkg)  # must actually stop it first: place_package() only takes effect on the NEXT cold start
                                 time.sleep(2)
                             if auto_clear:  # user opted in: wipes app data, which also stops the app
                                 clear_app_cache(pkg)
-                            launch(pkg, f"Rejoin attempt {st['attempts'] + 1}/{retry_limit} ({reason})", cold=(pkg not in running or slot_bad))
+                            launch(pkg, f"Rejoin attempt {st['attempts'] + 1}/{retry_limit} ({reason})", cold=(pkg not in running or slot_bad or ram_bad))
                         continue
 
                     # Process and window are alive.
@@ -2614,6 +2626,7 @@ def interactive_menu():
             ask_int("Retry Batch Delay seconds", 'retry_delay')
             ask_int("Minimum Rejoin Cooldown seconds", 'rejoin_cooldown')
             ask_int("Per-App RAM Refresh seconds", 'app_ram_refresh_interval')
+            ask_int("RAM limit MB per app (0 = disabled; restart it once exceeded)", 'ram_limit_mb')
             ask_bool("Auto-clear CACHE ONLY every 5 hours while Auto Rejoin runs?", 'auto_cache_clear_enabled')
             ask_bool("Clear ALL App Data on Rejoin (pm clear; may sign out accounts)?", 'clear_cache')
             ask_int("Launch Grace Period (hide Launching status after X seconds)", 'launch_grace')
