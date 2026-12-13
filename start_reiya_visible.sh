@@ -14,6 +14,22 @@ echo "========================================"
 echo " REI REJOIN VISIBLE AUTO-LAUNCHER"
 echo "========================================"
 
+# Termux's on-screen keyboard auto-popping up over the dashboard on every launch was an
+# explicit user complaint ("the keyboard ui... is so bad"). hide-soft-keyboard-on-startup
+# is a real Termux property for exactly this -- it only stops the keyboard from
+# auto-showing when a new session starts; tapping the terminal still brings it back
+# whenever text entry (a config prompt, etc.) is actually needed.
+PROP_FILE="$HOME/.termux/termux.properties"
+mkdir -p "$HOME/.termux"
+if [ -f "$PROP_FILE" ] && grep -q '^hide-soft-keyboard-on-startup' "$PROP_FILE"; then
+    : # user already has their own explicit setting; leave it alone
+elif [ -f "$PROP_FILE" ] && grep -q '^# *hide-soft-keyboard-on-startup' "$PROP_FILE"; then
+    sed -i 's/^# *hide-soft-keyboard-on-startup.*/hide-soft-keyboard-on-startup = true/' "$PROP_FILE"
+else
+    echo "hide-soft-keyboard-on-startup = true" >> "$PROP_FILE"
+fi
+command -v termux-reload-settings >/dev/null 2>&1 && termux-reload-settings
+
 echo "[1/4] Checking Termux dependencies..."
 unset LD_LIBRARY_PATH
 export DEBIAN_FRONTEND=noninteractive
