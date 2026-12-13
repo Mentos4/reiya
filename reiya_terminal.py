@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.70-REI-REJOIN"
-BUILD_TIME = "2026-12-13 00:50:00 UTC"
+BUILD_VERSION = "v6.9.71-REI-REJOIN"
+BUILD_TIME = "2026-12-13 01:10:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -459,16 +459,30 @@ def get_active_package_tasks(packages):
         r'(?m)^\s*Window #\d+ Window\{\S+ u\d+ ([A-Za-z0-9._]+)/', window_output))
     return active.union(window_packages.intersection(packages))
 
+_screen_size_cache = None  # physical resolution never changes mid-session (see below); cache like _title_bar_px
+
 def get_screen_size():
     """Screen (width, height), always landscape. `wm size` fails for the Termux user on
-    some devices, so ask through su first and only then fall back to a plain call."""
+    some devices, so ask through su first and only then fall back to a plain call.
+
+    Cached after the first successful read: `window_slot_ok()`/`package_slot()` each call
+    this, and together they run every WINDOW_CHECK (5s) for every running clone for the
+    whole length of a farming session -- that's an `su` shell fork every few seconds,
+    forever, for a value that is physically constant (a cloud phone's resolution doesn't
+    change at runtime, and the max/min normalization below already absorbs any rotation
+    flip). A failed probe (falling through to the 1280x720 fallback) is never cached, so a
+    transient `su` hiccup can't freeze in a wrong value for the rest of the run."""
+    global _screen_size_cache
+    if _screen_size_cache:
+        return _screen_size_cache
     for cmd in ("su -c 'wm size'", 'wm size'):
         # `wm size` prints physical first and active override second. Cloud
         # phones commonly use an override, so the last size is the live one.
         matches = re.findall(r'(\d+)x(\d+)', run_cmd(cmd, timeout=3).stdout or '')
         if matches:
             w, h = (int(value) for value in matches[-1])
-            return max(w, h), min(w, h)
+            _screen_size_cache = (max(w, h), min(w, h))
+            return _screen_size_cache
     return 1280, 720
 
 def _build_launch_urls(game_id):
