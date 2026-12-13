@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.76-REI-REJOIN"
-BUILD_TIME = "2026-12-13 23:10:00 UTC"
+BUILD_VERSION = "v6.9.77-REI-REJOIN"
+BUILD_TIME = "2026-12-13 23:45:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -633,43 +633,76 @@ def place_packages(packages):
     """Write every package's slot. Returns {package: written_ok}."""
     return {pkg: place_package(pkg, packages) for pkg in packages}
 
-# Texture quality override: 0 (lowest) .. 3 (highest). Matches the integer scale used by
-# many published Roblox low-graphics FastFlag guides.
+# v6.9.76: the original flag set here (FFlagDisablePostFx / FIntFPSCap / etc.) was wrong --
+# none of those are confirmed to still do anything: Roblox shipped a client-side FastFlag
+# Allowlist in Sept 2025 that silently ignores any flag not on Roblox's own list (no crash,
+# just a no-op), and flags with "Debug"/"Test" in the name are explicitly the least likely to
+# be on it. Replaced with the flag set published by Masterstrap-Android (github.com/
+# Masterstrap/Masterstrap-Android), an open-source Android-specific Roblox FastFlag tool built
+# for this exact purpose (confirmed live working by the user against a real mobile graphics-
+# tuning app's settings screen that matches it feature-for-feature) -- far stronger evidence
+# than a generic PC Bloxstrap flag list. Still no guarantee every flag survives Roblox's
+# allowlist forever; an unrecognized/blocked flag is simply ignored, never breakage.
 # One hardcoded FastFlag bundle per level -- NOT individually configurable (explicit user
 # request: pick a preset, not a pile of toggles). 'Off' writes nothing. Each step up trades
 # some of the previous step's savings for more visual fidelity; 'Lowest' is tuned for the
 # best FPS/least resource use for an AFK/farming clone sitting in the background, not for
-# actively playing. Confidence varies by flag -- see the per-flag comments below. A flag
-# Roblox doesn't recognize on a given build is simply ignored (no crash), so a stale/wrong
-# entry degrades to a no-op rather than breaking the app.
+# actively playing.
 GRAPHICS_PRESETS = {
     'Off': {},
     'Lowest': {
-        'FFlagDisablePostFx': 'True',                       # no bloom/color correction/depth of field (well documented)
-        'DFIntTextureQualityOverride': '0',                 # lowest texture resolution (well documented)
-        'DFIntDebugFRMQualityLevelOverride': '1',           # pins the in-game quality slider to its lowest level -- this is
-                                                             # the single lever that cascades into fewer particles, shorter
-                                                             # view distance, simpler shadows/decals/water (no dedicated
-                                                             # "disable particles"/"disable animation" flag is verified to
-                                                             # exist, so this cascade is the actual mechanism for that)
-        'DFFlagDebugRenderForceTechnologyVoxel': 'True',    # forces the older/cheaper lighting technology (less confirmed; no-op if retired on a build)
-        'FIntFPSCap': '15',                                 # caps Roblox's own render rate -- real, widely documented; low
-                                                             # on purpose since an AFK farming clone doesn't need 60fps
+        'DFIntDebugFRMQualityLevelOverride': '1',                       # in-game quality slider, 1 (lowest) .. 21 (highest)
+        'FIntDebugForceMSAASamples': '0',                               # no anti-aliasing
+        'DFFlagTextureQualityOverrideEnabled': 'True',
+        'DFIntTextureQualityOverride': '1',                             # 0=Auto, 1=Low, 2=Med, 3=High
+        'DFIntDebugTextureManagerSkipMips': '12',                       # skip the highest-res texture mip levels
+        'DFIntDebugLimitMinTextureResolutionWhenSkipMips': '128',
+        'FIntRenderShadowmapBias': '-1',                                # disable shadows
+        'FIntRenderShadowHugeRadius': '0',
+        'FIntRenderMaxShadowAtlasUsageBeforeDownscale': '50',
+        'DFIntRenderPostFxBasePixelCount': '0',                         # disable post-FX (bloom/depth-of-field/color grading)
+        'FFlagBloomFrmCutoff': 'True',
+        'FIntRobloxGuiBlurIntensity': '0',                              # disable GUI blur
+        'FIntFRMMaxGrassDistance': '0',                                 # remove grass
+        'FIntFRMMinGrassDistance': '0',
+        'DFIntCSGLevelOfDetailSwitchingDistanceL12': '0',               # force low-poly 3D models
+        'DFIntCSGLevelOfDetailSwitchingDistanceL23': '0',
+        'DFIntCSGLevelOfDetailSwitchingDistanceL34': '0',
+        'FFlagAdaptiveMeshCacheSizeForAndroid': 'True',
+        'FFlagUnifiedMeshCacheSizeComputation': 'True',
+        'FIntDefaultMeshCacheSizeMB': '128',                            # smallest mesh memory budget
+        'DFIntTaskSchedulerTargetFps': '15',                            # low on purpose -- an AFK farming clone doesn't need 60fps
     },
     'Low': {
-        'FFlagDisablePostFx': 'True',
-        'DFIntTextureQualityOverride': '0',
-        'DFIntDebugFRMQualityLevelOverride': '4',
-        'FIntFPSCap': '30',
+        'DFIntDebugFRMQualityLevelOverride': '6',
+        'FIntDebugForceMSAASamples': '0',
+        'DFFlagTextureQualityOverrideEnabled': 'True',
+        'DFIntTextureQualityOverride': '1',
+        'DFIntDebugTextureManagerSkipMips': '8',
+        'DFIntDebugLimitMinTextureResolutionWhenSkipMips': '128',
+        'DFIntRenderPostFxBasePixelCount': '0',
+        'FFlagBloomFrmCutoff': 'True',
+        'FIntFRMMaxGrassDistance': '0',
+        'FIntFRMMinGrassDistance': '0',
+        'FFlagAdaptiveMeshCacheSizeForAndroid': 'True',
+        'FFlagUnifiedMeshCacheSizeComputation': 'True',
+        'FIntDefaultMeshCacheSizeMB': '256',
+        'DFIntTaskSchedulerTargetFps': '30',
     },
     'Medium': {
-        'DFIntTextureQualityOverride': '1',
         'DFIntDebugFRMQualityLevelOverride': '10',
-        'FIntFPSCap': '60',
+        'DFFlagTextureQualityOverrideEnabled': 'True',
+        'DFIntTextureQualityOverride': '2',
+        'FFlagAdaptiveMeshCacheSizeForAndroid': 'True',
+        'FFlagUnifiedMeshCacheSizeComputation': 'True',
+        'FIntDefaultMeshCacheSizeMB': '256',
+        'DFIntTaskSchedulerTargetFps': '60',
     },
     'High': {
+        'DFIntDebugFRMQualityLevelOverride': '18',                      # near-max, still pinned so it can't auto-raise further on its own
+        'DFFlagTextureQualityOverrideEnabled': 'True',
         'DFIntTextureQualityOverride': '3',
-        'DFIntDebugFRMQualityLevelOverride': '18',          # near-max quality, still pinned so it can't auto-raise further on its own
+        'FIntDefaultMeshCacheSizeMB': '512',
     },
 }
 
