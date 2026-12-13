@@ -49,7 +49,7 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.80-REI-REJOIN"
+BUILD_VERSION = "v6.9.81-REI-REJOIN"
 BUILD_TIME = "2026-12-14 01:45:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
@@ -633,78 +633,118 @@ def place_packages(packages):
     """Write every package's slot. Returns {package: written_ok}."""
     return {pkg: place_package(pkg, packages) for pkg in packages}
 
-# v6.9.76: the original flag set here (FFlagDisablePostFx / FIntFPSCap / etc.) was wrong --
-# none of those are confirmed to still do anything: Roblox shipped a client-side FastFlag
-# Allowlist in Sept 2025 that silently ignores any flag not on Roblox's own list (no crash,
-# just a no-op), and flags with "Debug"/"Test" in the name are explicitly the least likely to
-# be on it. Replaced with the flag set published by Masterstrap-Android (github.com/
-# Masterstrap/Masterstrap-Android), an open-source Android-specific Roblox FastFlag tool built
-# for this exact purpose (confirmed live working by the user against a real mobile graphics-
-# tuning app's settings screen that matches it feature-for-feature) -- far stronger evidence
-# than a generic PC Bloxstrap flag list. Still no guarantee every flag survives Roblox's
-# allowlist forever; an unrecognized/blocked flag is simply ignored, never breakage.
+# v6.9.81: Roblox only applies a locally-set FastFlag whose name is on its own SIGNED
+# allowlist. Confirmed on a live free.nokaA (2.749) by reading the flag variables out of the
+# running process: the loader prints the file (`LoadClientSettingsFromLocal`), then its parser
+# keeps only the names found in the file's `DFStringAllowedPublicFlags` blob -- base64 JSON of
+# {"Signature": <Ed25519, hex>, "Allowed": [...]}. A plain flat file has no blob, so EVERY flag
+# was silently dropped. With Roblox's own blob included, the allowed flags take effect. The
+# blob cannot be edited (it is signed), so a flag not on the list cannot be applied at all --
+# that includes the FPS cap, texture mip skipping, shadow, post-FX, blur and mesh cache flags
+# the earlier presets carried. Do not add flags outside FLAG_ALLOWED to a preset.
 # One hardcoded FastFlag bundle per level -- NOT individually configurable (explicit user
-# request: pick a preset, not a pile of toggles). 'Off' writes nothing. Each step up trades
-# some of the previous step's savings for more visual fidelity; 'Lowest' is tuned for the
-# best FPS/least resource use for an AFK/farming clone sitting in the background, not for
-# actively playing.
+# request: pick a preset, not a pile of toggles). 'Off' writes nothing. 'Lowest' is tuned for
+# an AFK/farming clone sitting in the background, not for actively playing.
+# (The two TextureQuality flags are allowed but 2.749 has no such variable; harmless.)
 GRAPHICS_PRESETS = {
     'Off': {},
     'Lowest': {
-        'DFIntDebugFRMQualityLevelOverride': '1',                       # in-game quality slider, 1 (lowest) .. 21 (highest)
+        'DFIntDebugFRMQualityLevelOverride': '1',                       # quality slider, 1 (lowest) .. 21 (highest)
         'FIntDebugForceMSAASamples': '0',                               # no anti-aliasing
         'DFFlagTextureQualityOverrideEnabled': 'True',
-        'DFIntTextureQualityOverride': '1',                             # 0=Auto, 1=Low, 2=Med, 3=High
-        'DFIntDebugTextureManagerSkipMips': '12',                       # skip the highest-res texture mip levels
-        'DFIntDebugLimitMinTextureResolutionWhenSkipMips': '128',
-        'FIntRenderShadowmapBias': '-1',                                # disable shadows
-        'FIntRenderShadowHugeRadius': '0',
-        'FIntRenderMaxShadowAtlasUsageBeforeDownscale': '50',
-        'DFIntRenderPostFxBasePixelCount': '0',                         # disable post-FX (bloom/depth-of-field/color grading)
-        'FFlagBloomFrmCutoff': 'True',
-        'FIntRobloxGuiBlurIntensity': '0',                              # disable GUI blur
+        'DFIntTextureQualityOverride': '1',                             # 1=Low, 2=Med, 3=High
         'FIntFRMMaxGrassDistance': '0',                                 # remove grass
         'FIntFRMMinGrassDistance': '0',
         'DFIntCSGLevelOfDetailSwitchingDistanceL12': '0',               # force low-poly 3D models
         'DFIntCSGLevelOfDetailSwitchingDistanceL23': '0',
         'DFIntCSGLevelOfDetailSwitchingDistanceL34': '0',
-        'FFlagAdaptiveMeshCacheSizeForAndroid': 'True',
-        'FFlagUnifiedMeshCacheSizeComputation': 'True',
-        'FIntDefaultMeshCacheSizeMB': '128',                            # smallest mesh memory budget
-        'DFIntTaskSchedulerTargetFps': '15',                            # low on purpose -- an AFK farming clone doesn't need 60fps
+        'DFFlagDebugPauseVoxelizer': 'True',                            # stop lighting voxel updates
+        'FFlagDebugSkyGray': 'True',                                    # flat gray sky
     },
     'Low': {
         'DFIntDebugFRMQualityLevelOverride': '6',
         'FIntDebugForceMSAASamples': '0',
         'DFFlagTextureQualityOverrideEnabled': 'True',
         'DFIntTextureQualityOverride': '1',
-        'DFIntDebugTextureManagerSkipMips': '8',
-        'DFIntDebugLimitMinTextureResolutionWhenSkipMips': '128',
-        'DFIntRenderPostFxBasePixelCount': '0',
-        'FFlagBloomFrmCutoff': 'True',
         'FIntFRMMaxGrassDistance': '0',
         'FIntFRMMinGrassDistance': '0',
-        'FFlagAdaptiveMeshCacheSizeForAndroid': 'True',
-        'FFlagUnifiedMeshCacheSizeComputation': 'True',
-        'FIntDefaultMeshCacheSizeMB': '256',
-        'DFIntTaskSchedulerTargetFps': '30',
     },
     'Medium': {
         'DFIntDebugFRMQualityLevelOverride': '10',
         'DFFlagTextureQualityOverrideEnabled': 'True',
         'DFIntTextureQualityOverride': '2',
-        'FFlagAdaptiveMeshCacheSizeForAndroid': 'True',
-        'FFlagUnifiedMeshCacheSizeComputation': 'True',
-        'FIntDefaultMeshCacheSizeMB': '256',
-        'DFIntTaskSchedulerTargetFps': '60',
     },
     'High': {
-        'DFIntDebugFRMQualityLevelOverride': '18',                      # near-max, still pinned so it can't auto-raise further on its own
+        'DFIntDebugFRMQualityLevelOverride': '18',                      # near-max, still pinned
         'DFFlagTextureQualityOverrideEnabled': 'True',
         'DFIntTextureQualityOverride': '3',
-        'FIntDefaultMeshCacheSizeMB': '512',
     },
 }
+
+# Roblox's signed allowlist is only published in the desktop client settings; the Android
+# client checks the same signature. Refreshed daily because Roblox can change the list.
+FLAG_ALLOWLIST_KEY = 'DFStringAllowedPublicFlags'
+FLAG_ALLOWLIST_URL = 'https://clientsettingscdn.roblox.com/v2/settings/application/PCDesktopClient'
+FLAG_ALLOWLIST_FILE = os.path.join(os.path.dirname(CONFIG_FILE), 'flag_allowlist.txt')
+FLAG_ALLOWLIST_MAX_AGE = 86400
+FLAG_ALLOWLIST_RETRY = 600
+_flag_allowlist = {'blob': '', 'checked': 0.0}
+# Copy taken 2026-12-13, used only when neither the download nor the cache is available.
+FLAG_ALLOWLIST_FALLBACK = (
+    'eyJTaWduYXR1cmUiOiJkNjFlMTJkNjNkNTA2MWM0ODA3OTBkYTA4Y2FjNmQ4NmY1N2RhN2U0NGI2NDNhNjBiNDMx'
+    'OWRhZWNjOTNhZWNkNmE0MjFjMzk3OGRiNzc2ZGU4ZGUwMzk5MWFlZjU2MGI4MjRkMWUwY2UyYTUwMjllMjI4NTdm'
+    'M2Q4OTk5OTkwMCIsIkFsbG93ZWQiOlsiREZGbGFnRGVidWdQYXVzZVZveGVsaXplciIsIkRGRmxhZ0Rpc2FibGVE'
+    'UElTY2FsZSIsIkRGRmxhZ1RleHR1cmVRdWFsaXR5T3ZlcnJpZGVFbmFibGVkIiwiREZJbnRDU0dMZXZlbE9mRGV0'
+    'YWlsU3dpdGNoaW5nRGlzdGFuY2UiLCJERkludENTR0xldmVsT2ZEZXRhaWxTd2l0Y2hpbmdEaXN0YW5jZUwxMiIs'
+    'IkRGSW50Q1NHTGV2ZWxPZkRldGFpbFN3aXRjaGluZ0Rpc3RhbmNlTDIzIiwiREZJbnRDU0dMZXZlbE9mRGV0YWls'
+    'U3dpdGNoaW5nRGlzdGFuY2VMMzQiLCJERkludERlYnVnRlJNUXVhbGl0eUxldmVsT3ZlcnJpZGUiLCJERkludFRl'
+    'eHR1cmVRdWFsaXR5T3ZlcnJpZGUiLCJGRmxhZ0RlYnVnR3JhcGhpY3NQcmVmZXJEM0QxMSIsIkZGbGFnRGVidWdH'
+    'cmFwaGljc1ByZWZlck9wZW5HTCIsIkZGbGFnRGVidWdHcmFwaGljc1ByZWZlclZ1bGthbiIsIkZGbGFnRGVidWdT'
+    'a3lHcmF5IiwiRkZsYWdIYW5kbGVBbHRFbnRlckZ1bGxzY3JlZW5NYW51YWxseSIsIkZJbnREZWJ1Z0ZvcmNlTVNB'
+    'QVNhbXBsZXMiLCJGSW50RlJNTWF4R3Jhc3NEaXN0YW5jZSIsIkZJbnRGUk1NaW5HcmFzc0Rpc3RhbmNlIiwiRklu'
+    'dEdyYXNzTW92ZW1lbnRSZWR1Y2VkTW90aW9uRmFjdG9yIl19'
+)
+
+def parse_flag_allowlist(blob):
+    """Names inside a signed allowlist blob, or [] if it is not one."""
+    try:
+        data = json.loads(base64.b64decode(blob))
+        if len(data['Signature']) == 128 and isinstance(data['Allowed'], list):
+            return data['Allowed']
+    except Exception:
+        pass
+    return []
+
+def get_flag_allowlist():
+    """Roblox's signed allowlist blob: fresh download, else cache, else built-in copy."""
+    now = time.time()
+    if _flag_allowlist['blob'] and now - _flag_allowlist['checked'] < FLAG_ALLOWLIST_RETRY:
+        return _flag_allowlist['blob']
+    cached, age = '', None
+    try:
+        with open(FLAG_ALLOWLIST_FILE, encoding='ascii') as f:
+            cached = f.read().strip()
+        age = now - os.path.getmtime(FLAG_ALLOWLIST_FILE)
+    except (OSError, ValueError):
+        pass
+    if not parse_flag_allowlist(cached):
+        cached, age = '', None
+    blob = cached
+    if age is None or age > FLAG_ALLOWLIST_MAX_AGE:
+        try:
+            fresh = json.loads(_curl_get(FLAG_ALLOWLIST_URL, timeout=20))['applicationSettings'][FLAG_ALLOWLIST_KEY]
+        except Exception:
+            fresh = ''
+        if parse_flag_allowlist(fresh):
+            blob = fresh
+            try:
+                os.makedirs(os.path.dirname(FLAG_ALLOWLIST_FILE), exist_ok=True)
+                with open(FLAG_ALLOWLIST_FILE, 'w', encoding='ascii') as f:
+                    f.write(fresh)
+            except OSError:
+                pass
+    _flag_allowlist.update(blob=blob or FLAG_ALLOWLIST_FALLBACK, checked=now)
+    return _flag_allowlist['blob']
 
 def build_fastflags(cfg):
     """FastFlags to write into every clone before each cold launch: the preset picked in
@@ -758,7 +798,9 @@ def write_client_app_settings(package, fastflags):
     if not fastflags:
         res = run_cmd(f"su -c 'rm -f {path}'", timeout=5)
         return res.returncode == 0
-    payload = base64.b64encode(json.dumps(fastflags, sort_keys=True).encode('utf-8')).decode('ascii')
+    # Without Roblox's signed allowlist in the same file, every flag is ignored.
+    flags = {FLAG_ALLOWLIST_KEY: get_flag_allowlist(), **fastflags}
+    payload = base64.b64encode(json.dumps(flags, sort_keys=True).encode('utf-8')).decode('ascii')
     res = run_cmd(
         f"su -c 'mkdir -p {directory} && echo {payload} | base64 -d > {path} "
         f"&& chmod 755 {directory} && chmod 644 {path} "
@@ -2907,7 +2949,7 @@ def interactive_menu():
                 ('11', 'Clear ALL App Data on Rejoin (pm clear; may sign out accounts)?', 'bool', 'clear_cache', None),
                 ('12', 'Launch Grace Period (hide Launching status after X seconds)', 'int', 'launch_grace', None),
                 ('13', 'Graphics preset (written to each clone before every cold launch; Lowest = best FPS/least usage, for AFK farming)', 'choice', 'graphics_preset', ['Off', 'Lowest', 'Low', 'Medium', 'High']),
-                ('14', 'Your own FastFlags (raw JSON, applied last so it overrides the preset)', 'json', 'ff_custom', None),
+                ('14', 'Your own FastFlags (raw JSON, overrides the preset; Roblox ignores any flag not on its allowlist)', 'json', 'ff_custom', None),
             ]
             while True:
                 print("\n--- [ TIMING & AUTO-REJOIN OPTIONS ] ---")
