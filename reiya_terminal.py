@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.82-REI-REJOIN"
-BUILD_TIME = "2026-12-14 01:45:00 UTC"
+BUILD_VERSION = "v6.9.83-REI-REJOIN"
+BUILD_TIME = "2026-12-15 10:24:35 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -2533,15 +2533,20 @@ class TerminalRejoinLoop:
                     wait_time = min(0.1, max(0.0, deadline - time.monotonic()))
                     if input_fd is not None:
                         rlist, _, _ = select.select([input_fd], [], [], wait_time)
-                        if rlist and os.read(input_fd, 1) in (b'\r', b'\n'):
-                            self.stop()
-                            break
+                        if rlist:
+                            key = os.read(input_fd, 1)
+                            if key in (b'\r', b'\n'):
+                                self.stop()
+                                break
+                            # Ignore stray keys and terminal escape sequences. They are
+                            # common on Android soft keyboards and must not stop monitoring.
                     elif os.name == 'posix':
                         rlist, _, _ = select.select([sys.stdin], [], [], wait_time)
                         if rlist:
-                            sys.stdin.readline()
-                            self.stop()
-                            break
+                            line = sys.stdin.readline()
+                            if line in ('\n', '\r', '\r\n', ''):
+                                self.stop()
+                                break
                     else:
                         time.sleep(wait_time)
 
@@ -3149,9 +3154,12 @@ def interactive_menu():
             pause()
 
         elif choice == '8':
-            rejoin_engine.start(config)
-            rejoin_engine.render_live_dashboard(config)
-            rejoin_engine.stop()
+            if rejoin_engine.start(config):
+                rejoin_engine.render_live_dashboard(config)
+                rejoin_engine.stop()
+            else:
+                print("\n[!] Auto Rejoin could not start. Check package selection and see the activity log.")
+                pause()
             try:
                 import termios
                 termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
