@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.83-REI-REJOIN"
-BUILD_TIME = "2026-12-15 10:24:35 UTC"
+BUILD_VERSION = "v6.9.84-REI-REJOIN"
+BUILD_TIME = "2026-12-16 15:35:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 
@@ -85,6 +85,7 @@ DEFAULT_CONFIG = {
     'dashboard_refresh_interval': 2,
     'app_ram_refresh_interval': 30,
     'launch_wait': CLONE_LAUNCH_DELAY_SECONDS,
+    'launch_grace': 25,
     'rejoin_cooldown': 10,
     'sequential_join': True,
     'clear_cache': False,
@@ -138,6 +139,7 @@ _CONFIG_RANGES = {
     'dashboard_refresh_interval': (0.5, 60.0),
     'app_ram_refresh_interval': (10.0, 3600.0),
     'launch_wait': (0.0, 300.0),
+    'launch_grace': (5.0, 300.0),
     'offline_wait': (0.0, 300.0),
     'retry_delay': (1.0, 3600.0),
     'rejoin_cooldown': (1.0, 3600.0),
@@ -198,49 +200,58 @@ def validate_config(values):
     clean.pop('system_ram_refresh_interval', None)  # live dumpsys sampling has no cache
     return clean
 
+_CONFIG_LOCK = threading.RLock()
+
 def load_config():
     global config
-    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
-    saved = {}
-    for candidate in (CONFIG_FILE, CONFIG_FILE + '.bak'):
-        if not os.path.exists(candidate):
-            continue
-        try:
-            with open(candidate, 'r', encoding='utf-8') as f:
-                saved = json.load(f)
-            break
-        except Exception as e:
-            print(f"[!] Warning loading config from {candidate}: {e}")
-    config = validate_config(saved)
-    return config
-
-def save_config():
-    global config
-    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
-    config = validate_config(config)
-    temp_path = CONFIG_FILE + '.tmp'
-    backup_path = CONFIG_FILE + '.bak'
-    try:
-        with open(temp_path, 'w', encoding='utf-8', newline='\n') as f:
-            json.dump(config, f, indent=2, default=str)
-            f.write('\n')
-            f.flush()
-            os.fsync(f.fileno())
-        if os.path.exists(CONFIG_FILE):
-            shutil.copy2(CONFIG_FILE, backup_path)
-        os.replace(temp_path, CONFIG_FILE)
-    finally:
-        if os.path.exists(temp_path):
+    with _CONFIG_LOCK:
+        os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+        saved = {}
+        for candidate in (CONFIG_FILE, CONFIG_FILE + '.bak'):
+            if not os.path.exists(candidate):
+                continue
             try:
-                os.remove(temp_path)
-            except OSError:
-                pass
+                with open(candidate, 'r', encoding='utf-8') as f:
+                    saved = json.load(f)
+                break
+            except Exception as e:
+                print(f"[!] Warning loading config from {candidate}: {e}")
+        config = validate_config(saved)
+        return config
+
+def save_config(cfg=None):
+    global config
+    with _CONFIG_LOCK:
+        os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+        target_cfg = validate_config(config if cfg is None else cfg)
+        if cfg is None or cfg is config:
+            config = target_cfg
+        else:
+            cfg.clear()
+            cfg.update(target_cfg)
+        temp_path = CONFIG_FILE + '.tmp'
+        backup_path = CONFIG_FILE + '.bak'
+        try:
+            with open(temp_path, 'w', encoding='utf-8', newline='\n') as f:
+                json.dump(target_cfg, f, indent=2, default=str)
+                f.write('\n')
+                f.flush()
+                os.fsync(f.fileno())
+            if os.path.exists(CONFIG_FILE):
+                shutil.copy2(CONFIG_FILE, backup_path)
+            os.replace(temp_path, CONFIG_FILE)
+        finally:
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
 
 # ==============================================================================
 # 1. ORIENTATION, APP LAUNCHER, WINDOW TILING & PACKAGE MANAGEMENT
 # ==============================================================================
 
-def run_cmd(cmd, timeout=5):
+def run_cmd(cmd, timeout=5, input_text=None):
     """Thin subprocess.run(shell=True, timeout=N) wrapper, kept deliberately
     simple. Two earlier attempts at making this "smarter" — start_new_session
     (setsid) and then process_group=0 — each broke su in a different way on
@@ -258,7 +269,7 @@ def run_cmd(cmd, timeout=5):
         cmd = '/system/bin/vu -c ' + cmd[len('su -c '):]
     try:
         res = subprocess.run(
-            cmd, shell=True,
+            cmd, shell=True, input=input_text,
             capture_output=True, text=True, timeout=timeout,
         )
         return res
@@ -304,27 +315,48 @@ def force_landscape(force=False):
 
 _hold_until = 0.0
 _hold_thread = None
+_hold_stop = threading.Event()
+_hold_lock = threading.Lock()
+
+def stop_hold_landscape():
+    """Cancel any active hold_landscape() loop so restore_rotation() is not overwritten."""
+    global _hold_until
+    with _hold_lock:
+        _hold_until = 0.0
+        _hold_stop.set()
+        thread = _hold_thread
+    if thread and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=3)
 
 def hold_landscape(seconds=20):
     """Right after a launch the phone can flip to portrait for a moment (a restart resets the
     rotation setting), and a flip makes the clone's floating window clamp to the portrait width
-    and overwrite its saved slot. So re-assert landscape every 0.2s in the background for a
-    while; this is what kept a restarted clone in its slot when tested."""
+    and overwrite its saved slot. Re-assert landscape in short root shell bursts (5 checks per
+    su fork instead of 1 fork per 0.2s) and allow cancellation via stop_hold_landscape()."""
     global _hold_until, _hold_thread
-    _hold_until = max(_hold_until, time.time() + seconds)
-    if _hold_thread and _hold_thread.is_alive():
-        return
-    def work():
-        while time.time() < _hold_until:
-            if _get_rotation_setting('user_rotation') != '1':
-                run_cmd("su -c 'settings put system accelerometer_rotation 0; settings put system user_rotation 1'", timeout=3)
-            time.sleep(0.2)
-    _hold_thread = threading.Thread(target=work, daemon=True)
-    _hold_thread.start()
+    with _hold_lock:
+        _hold_stop.clear()
+        _hold_until = max(_hold_until, time.time() + seconds)
+        if _hold_thread and _hold_thread.is_alive():
+            return
+        burst_cmd = (
+            "su -c 'i=0; while [ $i -lt 5 ]; do "
+            "[ \"$(settings get system user_rotation)\" != \"1\" ] && "
+            "settings put system accelerometer_rotation 0 && settings put system user_rotation 1; "
+            "i=$((i+1)); [ $i -lt 5 ] && sleep 0.4; done'"
+        )
+        def work():
+            while not _hold_stop.is_set() and time.time() < _hold_until:
+                run_cmd(burst_cmd, timeout=5)
+                if _hold_stop.wait(0.2):
+                    break
+        _hold_thread = threading.Thread(target=work, daemon=True)
+        _hold_thread.start()
 
 def restore_rotation():
     """Put the rotation settings back to what they were before force_landscape()."""
     global _rotation_applied_at
+    stop_hold_landscape()
     backup = config.get('rotation_backup')
     if not backup:
         return
@@ -611,10 +643,11 @@ def set_window_prefs(package, rect):
     x, y, w, h = rect
     for side, value in (('left', x), ('top', y), ('right', x + w), ('bottom', y + h)):
         xml = re.sub(rf'(app_cloner_current_window_{side}" value=")\d+', rf'\g<1>{value}', xml)
-    # Overwrite in place (cat >) so the file keeps the app's owner and permissions. Go through
-    # run_cmd so `su` is mapped to `vu` on cloud phones that have no su binary.
+    # Overwrite in place (base64 -d >) via stdin so the file keeps the app's owner/permissions
+    # and large payloads never hit Android's ARG_MAX limit. Go through run_cmd so `su` is mapped
+    # to `vu` on cloud phones that have no su binary.
     payload = base64.b64encode(xml.encode('utf-8')).decode('ascii')
-    if run_cmd(f"su -c 'echo {payload} | base64 -d > {path}'", timeout=6).returncode != 0:
+    if run_cmd(f"su -c 'base64 -d > {path}'", timeout=6, input_text=payload).returncode != 0:
         return False
     written = run_cmd(f"su -c 'cat {path}'", timeout=5).stdout or ''
     return all(f'app_cloner_current_window_{side}" value="{value}"' in written
@@ -880,14 +913,28 @@ while true do
 end
 """
 LOWGFX_DIRS = ('/sdcard/Arceus X/Autoexec', '/sdcard/Delta/Autoexecute')
+_lowgfx_synced_state = None
 
-def sync_lowgfx_script(enabled):
-    """Install LOWGFX_LUA into every executor autoexec folder that exists, or remove it."""
-    payload = base64.b64encode(LOWGFX_LUA.encode('ascii')).decode('ascii')
+def sync_lowgfx_script(enabled, force=False):
+    """Install LOWGFX_LUA into every executor autoexec folder that exists, or remove it.
+    Memoized per desired state so multi-clone cold starts don't rewrite the same shared
+    executor folders repeatedly."""
+    global _lowgfx_synced_state
+    enabled = bool(enabled)
+    if not force and _lowgfx_synced_state is enabled:
+        return
+    payload = base64.b64encode(LOWGFX_LUA.encode('ascii')).decode('ascii') if enabled else None
+    all_ok = True
     for directory in LOWGFX_DIRS:
         target = f'"{directory}/rei_lowgfx.txt"'
-        action = f'echo {payload} | base64 -d > {target}' if enabled else f'rm -f {target}'
-        run_cmd(f"su -c '[ ! -d \"{directory}\" ] || {action}'", timeout=6)
+        if enabled:
+            res = run_cmd(f"su -c '[ ! -d \"{directory}\" ] || base64 -d > {target}'", timeout=6, input_text=payload)
+        else:
+            res = run_cmd(f"su -c '[ ! -d \"{directory}\" ] || rm -f {target}'", timeout=6)
+        if res.returncode != 0:
+            all_ok = False
+    if all_ok:
+        _lowgfx_synced_state = enabled
 
 def apply_graphics(package, cfg):
     """Everything the graphics preset needs on disk before `package` cold-starts."""
@@ -937,10 +984,11 @@ def write_client_app_settings(package, fastflags):
     flags = {FLAG_ALLOWLIST_KEY: get_flag_allowlist(), **fastflags}
     payload = base64.b64encode(json.dumps(flags, sort_keys=True).encode('utf-8')).decode('ascii')
     res = run_cmd(
-        f"su -c 'mkdir -p {directory} && echo {payload} | base64 -d > {path} "
+        f"su -c 'mkdir -p {directory} && base64 -d > {path} "
         f"&& chmod 755 {directory} && chmod 644 {path} "
         f"&& CTX=$(ls -dZ {base_dir} | cut -d\" \" -f1) && chcon -R \"$CTX\" {directory}'",
         timeout=6,
+        input_text=payload,
     )
     return res.returncode == 0
 
@@ -1024,20 +1072,24 @@ def _resolve_private_share_urls(package, navigation_url):
         return None
     headers = {'Content-Type': 'application/json', 'Cookie': '.ROBLOSECURITY=' + cookie,
                'Origin': 'https://www.roblox.com', 'Referer': 'https://www.roblox.com/'}
-    body = json.dumps({'linkId': codes[0], 'linkType': 'Server'}).encode('utf-8')
+    body = json.dumps({'linkId': codes[0], 'linkType': 'Server'})
     try:
+        payload = None
         for attempt in range(2):
-            request = urllib.request.Request('https://apis.roblox.com/sharelinks/v1/resolve-link',
-                                             data=body, headers=headers)
-            try:
-                with urllib.request.urlopen(request, timeout=8) as response:
-                    payload = json.load(response)
-                break
-            except urllib.error.HTTPError as exc:
-                csrf = exc.headers.get('x-csrf-token') if exc.headers else None
-                if exc.code != 403 or not csrf or attempt:
+            status, resp_headers, resp_body = _curl_post(
+                'https://apis.roblox.com/sharelinks/v1/resolve-link',
+                body, headers=headers, timeout=8,
+            )
+            if status == 403 and not attempt:
+                csrf = resp_headers.get('x-csrf-token')
+                if not csrf:
                     return None
                 headers['x-csrf-token'] = csrf
+                continue
+            if status != 200 or not resp_body:
+                return None
+            payload = json.loads(resp_body)
+            break
         if not isinstance(payload, dict):
             return None
         invite = payload.get('privateServerInviteData', payload)
@@ -1171,6 +1223,58 @@ def _curl_get(url, headers=None, timeout=10):
     res = run_cmd(cmd, timeout=timeout + 3)
     return res.stdout if res.returncode == 0 else ''
 
+def _parse_curl_http_response(raw):
+    """Parse `curl -i` output into (status_code, lowercased_headers, body)."""
+    if not raw:
+        return 0, {}, ''
+    text = raw.replace('\r\n', '\n')
+    status = 0
+    headers = {}
+    body = text
+    while body.startswith('HTTP/'):
+        sep = body.find('\n\n')
+        if sep == -1:
+            head, body = body, ''
+        else:
+            head, body = body[:sep], body[sep + 2:]
+        lines = head.split('\n')
+        parts = lines[0].split()
+        status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        headers = {}
+        for line in lines[1:]:
+            if ':' in line:
+                k, v = line.split(':', 1)
+                headers[k.strip().lower()] = v.strip()
+        if status != 100 and not (status == 200 and 'connection established' in lines[0].lower()):
+            break
+    return status, headers, body
+
+def _curl_post(url, body, headers=None, timeout=10):
+    """POST JSON over HTTPS via /system/bin/curl (with LD_LIBRARY_PATH cleared),
+    returning (status_code, lowercased_headers, response_body). Falls back to urllib
+    only when /system/bin/curl is absent (e.g. non-Android dev/test hosts)."""
+    if os.access('/system/bin/curl', os.X_OK):
+        hdr_args = ' '.join(f"-H {shlex.quote(f'{k}: {v}')}" for k, v in (headers or {}).items())
+        cmd = (
+            f"LD_LIBRARY_PATH= /system/bin/curl -sS -i --max-time {int(timeout)} "
+            f"-X POST {hdr_args} --data-binary @- {shlex.quote(str(url))}"
+        )
+        res = run_cmd(cmd, timeout=timeout + 3, input_text=body)
+        if res.returncode != 0:
+            return 0, {}, ''
+        return _parse_curl_http_response(res.stdout or '')
+    data = body.encode('utf-8') if isinstance(body, str) else body
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method='POST')
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, resp_headers, resp.read().decode('utf-8', errors='replace')
+    except urllib.error.HTTPError as exc:
+        resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())}
+        return exc.code, resp_headers, ''
+    except OSError:
+        return 0, {}, ''
+
 def _extract_roblox_identity(text):
     """Read a Roblox username or user ID from logs, preferences, or JSON data (from commit f55b982)."""
     if not text:
@@ -1286,6 +1390,10 @@ def _read_webview_cookies_db(package):
     try:
         with open(tmp_path, 'wb') as f:
             f.write(base64.b64decode(b64))
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
     except Exception:
         return ''
     return tmp_path
@@ -1303,10 +1411,10 @@ def _write_webview_cookies_db(package, local_path):
         return False
     path = _webview_cookies_path(package)
     owner = (run_cmd(f"su -c 'stat -c %U:%G {path}'", timeout=4).stdout or '').strip() or None
-    script = f"rm -f {path}-journal; echo {payload} | base64 -d > {path}"
+    script = f"rm -f {path}-journal; base64 -d > {path}"
     if owner:
         script += f"; chown {owner} {path}; chmod 660 {path}"
-    return run_cmd(f"su -c {shlex.quote(script)}", timeout=8).returncode == 0
+    return run_cmd(f"su -c {shlex.quote(script)}", timeout=8, input_text=payload).returncode == 0
 
 def webview_store_exists(package):
     """True if the clone's WebView Cookies file exists at all. It's only created the
@@ -1429,7 +1537,13 @@ def browse_for_cookie_file():
         subprocess.run(['termux-storage-get', dest], timeout=120)
     except (subprocess.TimeoutExpired, OSError):
         return None
-    return dest if os.path.isfile(dest) and os.path.getsize(dest) > 0 else None
+    if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+        try:
+            os.chmod(dest, 0o600)
+        except OSError:
+            pass
+        return dest
+    return None
 
 def parse_login_cookies_file(path):
     """Parse '<Label>_Place_ID = <id>' then 'Account_ID = <cookie>' pairs (blank-
@@ -1505,16 +1619,22 @@ def auto_login_accounts(path, packages, cfg):
         cfg['package_game_names'][pkg] = real_name or account['label']
         shown_name = real_name or account['label']
         results.append({'package': pkg, 'ok': True, 'detail': f"{uname} -> {shown_name}"})
-    save_config()
+    save_config(cfg)
     return results
 
-def get_package_username(package, cfg, idx):
-    """Resolve active Roblox username for package using commit f55b982 logic."""
+def get_package_username(package, cfg, idx, allow_probe=True):
+    """Resolve active Roblox username for package using commit f55b982 logic.
+    Pass allow_probe=False from the dashboard render thread so UI redraws never
+    block on a 4-second root log grep."""
     custom = cfg.get('package_account_names', {}).get(package)
     if custom:
         return custom
 
-    detected = get_roblox_username(package)
+    if allow_probe:
+        detected = get_roblox_username(package)
+    else:
+        cached = _roblox_username_cache.get(package)
+        detected = cached[0] if cached else ''
     if detected:
         return detected
 
@@ -1910,13 +2030,14 @@ def format_uptime(seconds):
     return f"{h:02d}h:{m:02d}m:{sec:02d}s"
 
 def take_screenshot(output_path=None):
-    """Capture as root, then copy the PNG into a Termux-owned file."""
+    """Capture as root (via run_cmd so su -> vu works on cloud phones), then copy
+    the PNG into a Termux-owned file and clean up the temporary /sdcard copy."""
     output_path = output_path or os.path.join(os.path.expanduser('~'), '.rei_rejoin_screenshot.png')
     root_path = '/sdcard/rei_rejoin_webhook.png'
     try:
-        command = f"su -c 'screencap -p {root_path} && base64 {root_path}'"
-        result = subprocess.run(command, shell=True, capture_output=True, timeout=15)
-        image_data = base64.b64decode(result.stdout, validate=False)
+        command = f"su -c 'screencap -p {root_path} && base64 {root_path}; rc=$?; rm -f {root_path}; exit $rc'"
+        result = run_cmd(command, timeout=15)
+        image_data = base64.b64decode((result.stdout or '').encode('ascii', errors='ignore'), validate=False)
         if result.returncode == 0 and image_data.startswith(b'\x89PNG\r\n\x1a\n'):
             with open(output_path, 'wb') as image_file:
                 image_file.write(image_data)
@@ -1994,14 +2115,22 @@ def send_discord_webhook(webhook_url, statuses=None, start_time=None):
         print('[+] Webhook sent with screenshot.' if has_shot else '[+] Webhook JSON sent.')
 
 def _post_webhook_curl(webhook_url, payload, screenshot_path):
-    """curl is the most reliable Discord transport on Termux."""
-    args = ['curl', '--noproxy', '*', '-sS', '-o', '/dev/null', '-w', '%{http_code}', '-X', 'POST',
+    """curl is the most reliable Discord transport on Termux. Prefer /system/bin/curl
+    with LD_LIBRARY_PATH cleared when present so Termux's bundled libssl can't break it."""
+    use_system_curl = os.access('/system/bin/curl', os.X_OK)
+    curl_bin = '/system/bin/curl' if use_system_curl else 'curl'
+    args = [curl_bin, '--noproxy', '*', '-sS', '-o', '/dev/null', '-w', '%{http_code}', '-X', 'POST',
             '-F', 'payload_json=' + json.dumps(payload)]
     if screenshot_path:
         args += ['-F', 'files[0]=@' + screenshot_path + ';type=image/png']
     args.append(webhook_url)
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=30)
+        run_kwargs = {'capture_output': True, 'text': True, 'timeout': 30}
+        if use_system_curl:
+            env = dict(os.environ)
+            env.pop('LD_LIBRARY_PATH', None)
+            run_kwargs['env'] = env
+        result = subprocess.run(args, **run_kwargs)
         if result.returncode == 0 and result.stdout.strip().startswith('2'):
             return True
         print(f"[!] curl webhook send failed: {result.stderr.strip() or result.stdout.strip()}")
@@ -2081,6 +2210,9 @@ class AppRamThread(threading.Thread):
                 ram_mb = get_process_ram(package, force=True)
                 any_value = any_value or ram_mb is not None
                 self.set_ram_fn(package, ram_mb)
+                # Warm username cache away from the dashboard UI thread when the app is alive.
+                if ram_mb is not None and not _roblox_username_cache.get(package, ('', 0))[0]:
+                    get_roblox_username(package)
                 if self.stop_event.wait(0.1):
                     return
             elapsed = time.monotonic() - cycle_started
@@ -2163,7 +2295,7 @@ class MaintenanceThread(threading.Thread):
         super().__init__(daemon=True)
         self.packages = list(dict.fromkeys(p for p in packages if valid_pkg(p)))
         self.cfg = cfg
-        self.interval = max(1.0, float(cfg.get('maintenance_interval_hours', 6)) * 3600)
+        self.interval = max(1.0, float(cfg.get('maintenance_interval_hours', DEFAULT_CONFIG['maintenance_interval_hours'])) * 3600)
         self.stop_event = stop_event
         self.log_fn = log_fn
 
@@ -2321,8 +2453,9 @@ class TerminalRejoinLoop:
             self.app_ram_thread = None
         if self.thread and self.thread is not threading.current_thread():
             self.thread.join(timeout=8)
-        if config.get('rotation_backup') and not get_running_packages(get_target_packages(config)):
-            restore_rotation()  # clones are gone: back to the user's rotation
+        stop_hold_landscape()
+        if config.get('rotation_backup') and get_running_packages(get_target_packages(config)) == set():
+            restore_rotation()  # clones are confirmed gone (not a failed root probe): back to user's rotation
         self.log("Auto rejoin loop stopped.")
 
     def render_live_dashboard(self, cfg):
@@ -2515,7 +2648,7 @@ class TerminalRejoinLoop:
                     ram_mb = info_d.get('ram_mb')
                     ram_short = f"{int(ram_mb)}M" if isinstance(ram_mb, (int, float)) and ram_mb > 0 else "N/A"
                     color, label = STATUS_STYLES.get(st, ('', st[:9]))
-                    out(table_row([idx, get_package_username(p, cfg, idx), p, f"{color}{label}{RESET}" if color else label,
+                    out(table_row([idx, get_package_username(p, cfg, idx, allow_probe=False), p, f"{color}{label}{RESET}" if color else label,
                                    ram_short, _resolve_package_game_name(p, cfg)]))
 
                 out(SEP)
@@ -3260,7 +3393,7 @@ def main():
     args = parser.parse_args()
 
     load_config()
-    if config.get('rotation_backup') and not get_running_packages(get_target_packages(config)):
+    if config.get('rotation_backup') and get_running_packages(get_target_packages(config)) == set():
         restore_rotation()  # a previous run was killed while forcing landscape
 
     if args.scan:

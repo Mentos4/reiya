@@ -1,10 +1,13 @@
+import base64
 import importlib.util
+import io
 import json
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -16,7 +19,7 @@ spec.loader.exec_module(reiya)
 
 class EnhancementTests(unittest.TestCase):
     def test_version_and_preset(self):
-        self.assertEqual(reiya.BUILD_VERSION, 'v6.9.1-REI-REJOIN')
+        self.assertRegex(reiya.BUILD_VERSION, r'^v\d+\.\d+\.\d+-REI-REJOIN$')
         self.assertIn(('Anime Dice', '113290951185459'), reiya.PRESET_GAMES)
         self.assertIn(('Ride a Pet', '124216119978534'), reiya.PRESET_GAMES)
 
@@ -24,39 +27,53 @@ class EnhancementTests(unittest.TestCase):
         clean = reiya.validate_config({
             'check_interval': -5,
             'retry_count': '500',
-            'window_mode': 'broken',
+            'launch_grace': 1,
+            'game_method': 'broken',
+            'graphics_preset': 'Ultra',
             'selected_packages': ['com.roblox.client', 'bad;command', 'com.roblox.client'],
             'rejoin_interval': 1,
             'ram_refresh_interval': 30,
             'system_ram_refresh_interval': 5,
+            'ram_limit_mb': 1024,
         })
         self.assertEqual(clean['check_interval'], 1)
         self.assertEqual(clean['retry_count'], 100)
-        self.assertEqual(clean['window_mode'], 'left_stack')
+        self.assertEqual(clean['launch_grace'], 5)
+        self.assertEqual(clean['game_method'], 'all')
+        self.assertEqual(clean['graphics_preset'], 'Lowest')
         self.assertEqual(clean['selected_packages'], ['com.roblox.client'])
         self.assertNotIn('rejoin_interval', clean)
         self.assertNotIn('ram_refresh_interval', clean)
         self.assertNotIn('system_ram_refresh_interval', clean)
+        self.assertNotIn('ram_limit_mb', clean)
         # the retired v6.8.96 90s Unknown wait is migrated to an immediate rejoin
         self.assertEqual(reiya.validate_config({'unknown_stall_seconds': 90})['unknown_stall_seconds'], 0)
         self.assertEqual(reiya.validate_config({'unknown_stall_seconds': 30})['unknown_stall_seconds'], 30)
 
-    def test_system_ram_uses_live_cloudphone_dumpsys_without_cache(self):
-        old_usage = reiya._last_ram_usage
+    def test_system_ram_prefers_proc_meminfo_and_falls_back_to_dumpsys(self):
+        old_usage, old_time = reiya._last_ram_usage, reiya._last_ram_time
         try:
-            reiya._last_ram_usage = (0.0, 0.0)
-            samples = [
-                subprocess.CompletedProcess('dumpsys', 0, 'Total RAM: 4,194,304K\nFree RAM: 1,048,576K\nUsed RAM: 3,145,728K\n', ''),
-                subprocess.CompletedProcess('dumpsys', 0, 'Total RAM: 4,194,304K\nFree RAM: 2,097,152K\nUsed RAM: 2,097,152K\n', ''),
-            ]
-            with mock.patch.object(reiya, 'run_cmd', side_effect=samples) as run_cmd, \
-                 mock.patch.object(reiya, '_read_proc_file') as proc_read:
+            reiya._last_ram_usage, reiya._last_ram_time = (0.0, 0.0), 0.0
+            meminfo = 'MemTotal:       4194304 kB\nMemAvailable:   1048576 kB\n'
+            with mock.patch.object(reiya, '_read_proc_file', return_value=meminfo) as proc_read, \
+                 mock.patch.object(reiya, 'run_cmd') as run_cmd:
                 self.assertEqual(reiya.get_ram_usage(), (3.0, 4.0))
+                # Cached within RAM_CACHE_TTL
+                self.assertEqual(reiya.get_ram_usage(), (3.0, 4.0))
+            self.assertEqual(proc_read.call_count, 1)
+            run_cmd.assert_not_called()
+
+            # Expire cache and simulate /proc/meminfo unavailable -> dumpsys fallback
+            reiya._last_ram_time = 0.0
+            dumpsys_out = subprocess.CompletedProcess(
+                'dumpsys', 0, 'Total RAM: 4,194,304K\nFree RAM: 2,097,152K\nUsed RAM: 2,097,152K\n', ''
+            )
+            with mock.patch.object(reiya, '_read_proc_file', return_value=None), \
+                 mock.patch.object(reiya, 'run_cmd', return_value=dumpsys_out) as run_cmd:
                 self.assertEqual(reiya.get_ram_usage(), (2.0, 4.0))
-            self.assertEqual(run_cmd.call_count, 2)
-            proc_read.assert_not_called()
+            self.assertEqual(run_cmd.call_count, 1)
         finally:
-            reiya._last_ram_usage = old_usage
+            reiya._last_ram_usage, reiya._last_ram_time = old_usage, old_time
 
     def test_atomic_config_and_backup_recovery(self):
         old_path, old_config = reiya.CONFIG_FILE, reiya.config
@@ -74,108 +91,211 @@ class EnhancementTests(unittest.TestCase):
         finally:
             reiya.CONFIG_FILE, reiya.config = old_path, old_config
 
-    def test_grid_and_stack_bounds(self):
-        self.assertEqual(reiya.calculate_window_bounds(0, 2, 1000, 800, 'left_stack'), (500, 0, 750, 156))
-        self.assertEqual(reiya.calculate_window_bounds(1, 2, 1000, 800, 'left_stack'), (750, 0, 1000, 156))
-        self.assertEqual(reiya.calculate_window_bounds(2, 4, 1000, 800, 'left_stack'), (750, 0, 875, 78))
-        self.assertEqual(reiya.calculate_window_bounds(3, 4, 1000, 800, 'grid'), (500, 400, 1000, 800))
-
     def test_screen_size_prefers_active_override(self):
-        output = subprocess.CompletedProcess(
-            'wm size', 0, 'Physical size: 1080x1920\nOverride size: 1844x920\n', ''
+        old_cache = reiya._screen_size_cache
+        try:
+            reiya._screen_size_cache = None
+            output = subprocess.CompletedProcess(
+                'wm size', 0, 'Physical size: 1080x1920\nOverride size: 1844x920\n', ''
+            )
+            with mock.patch.object(reiya, 'run_cmd', return_value=output):
+                self.assertEqual(reiya.get_screen_size(), (1844, 920))
+        finally:
+            reiya._screen_size_cache = old_cache
+
+    def test_window_slots_bottom_right_then_top_right_leftward(self):
+        slots = reiya.window_slots(4, 1920, 1080, 102)
+        self.assertEqual(len(slots), 4)
+        # Window 1 is bottom-right, Window 2 is above it in the same column
+        self.assertEqual(slots[0][0], slots[1][0])
+        self.assertGreater(slots[0][1], slots[1][1])
+        # Window 3 is in the next column to the left, bottom slot
+        self.assertLess(slots[2][0], slots[0][0])
+        self.assertEqual(slots[2][0], slots[3][0])
+        self.assertGreater(slots[2][1], slots[3][1])
+
+    def test_window_slot_ok_allows_maximized_and_flags_clamped(self):
+        old_screen, old_title = reiya._screen_size_cache, reiya._title_bar_px
+        try:
+            reiya._screen_size_cache = (1920, 1080)
+            reiya._title_bar_px = 102
+            pkgs = ['free.nokaA', 'free.nokaB']
+            expected = reiya.package_slot('free.nokaA', pkgs)
+            with mock.patch.object(reiya, 'read_window_rect', return_value=expected):
+                self.assertTrue(reiya.window_slot_ok('free.nokaA', pkgs))
+            # Maximized window is left alone
+            with mock.patch.object(reiya, 'read_window_rect', return_value=(0, 48, 1920, 980)):
+                self.assertTrue(reiya.window_slot_ok('free.nokaA', pkgs))
+            # Clamped/misplaced window is flagged
+            with mock.patch.object(reiya, 'read_window_rect', return_value=(100, 100, expected[2], expected[3])):
+                self.assertFalse(reiya.window_slot_ok('free.nokaA', pkgs))
+        finally:
+            reiya._screen_size_cache, reiya._title_bar_px = old_screen, old_title
+
+    def test_set_window_prefs_uses_stdin_payload(self):
+        orig_xml = (
+            '<map>'
+            '<int name="app_cloner_current_window_left" value="0" />'
+            '<int name="app_cloner_current_window_top" value="0" />'
+            '<int name="app_cloner_current_window_right" value="100" />'
+            '<int name="app_cloner_current_window_bottom" value="100" />'
+            '</map>'
         )
-        with mock.patch.object(reiya, 'run_cmd', return_value=output):
-            self.assertEqual(reiya.get_screen_size(), (1844, 920))
+        written_xml = {}
 
-    def test_window_apply_retries_until_new_task_exists(self):
-        commands = []
-        def command_result(command, timeout=None):
-            commands.append(command)
-            if 'dumpsys activity activities' in command and commands.count(command) == 1:
-                return subprocess.CompletedProcess(command, 0, 'no matching task', '')
-            if 'dumpsys activity recents' in command and commands.count(command) == 1:
-                return subprocess.CompletedProcess(command, 0, 'no matching task', '')
-            if 'dumpsys activity' in command:
-                return subprocess.CompletedProcess(
-                    command, 0, 'Task{abc #42 type=standard}\n  ActivityRecord com.roblox.client/.Activity', ''
-                )
-            return subprocess.CompletedProcess(command, 0, '', '')
+        def fake_run(cmd, timeout=5, input_text=None):
+            if 'cat ' in cmd:
+                return subprocess.CompletedProcess(cmd, 0, written_xml.get('xml', orig_xml), '')
+            if 'base64 -d' in cmd:
+                self.assertNotIn('echo ', cmd)
+                self.assertIsNotNone(input_text)
+                written_xml['xml'] = base64.b64decode(input_text).decode('utf-8')
+                return subprocess.CompletedProcess(cmd, 0, '', '')
+            return subprocess.CompletedProcess(cmd, 1, '', '')
 
-        with mock.patch.object(reiya, 'run_cmd', side_effect=command_result), \
-             mock.patch.object(reiya.time, 'sleep') as sleep:
-            self.assertTrue(reiya.apply_window_bounds('com.roblox.client', (500, 0, 750, 156), attempts=2))
-        sleep.assert_not_called()
-        self.assertTrue(any('am task resizeable 42 2' in command for command in commands))
-        resize_commands = [command for command in commands if 'am task resize 42 ' in command]
-        self.assertEqual(resize_commands, ["su -c 'am task resize 42 500 0 750 156'"])
+        with mock.patch.object(reiya, 'run_cmd', side_effect=fake_run):
+            self.assertTrue(reiya.set_window_prefs('free.nokaA', (1200, 500, 600, 420)))
+        self.assertIn('app_cloner_current_window_left" value="1200"', written_xml['xml'])
+        self.assertIn('app_cloner_current_window_right" value="1800"', written_xml['xml'])
 
-    def test_noka_task_and_freeform_frame_parsing(self):
-        dump = '''
-* Task{abc #41 type=standard A=unrelated.app}
-* Task{def #42 type=standard A=com.noka.clone visible=true bounds=[83,325][813,945]}
-  ActivityRecord{xyz u0 com.noka.clone/.MainActivity t42}
-'''
-        self.assertEqual(reiya._find_package_task_ids(dump, 'com.noka.clone'), ['42'])
-        self.assertEqual(
-            reiya._extract_freeform_bounds(dump, 'com.noka.clone', '42'),
-            (83, 325, 813, 945),
-        )
+    def test_classify_log_events_handles_states_and_teleport_teardown(self):
+        # Normal join
+        events = [
+            '2026-12-16T00:00:01Z,1.0, [FLog::SingleSurfaceApp] setStage: (stage:LuaApp)',
+            '2026-12-16T00:00:05Z,5.0, [FLog::SingleSurfaceApp] setStage: (stage:UGCGame)',
+            '2026-12-16T00:00:10Z,10.0, [FLog::Network] Connection accepted',
+        ]
+        self.assertEqual(reiya._classify_log_events(events, 20.0)[0], 'ingame')
 
-    def test_noka_gesture_fallback_uses_caption_and_corner(self):
-        ok = subprocess.CompletedProcess('cmd', 0, '', '')
-        with mock.patch.object(reiya, 'run_cmd', return_value=ok) as run_cmd, \
-             mock.patch.object(reiya.time, 'sleep'):
-            self.assertTrue(reiya._drag_freeform_window(
-                'com.noka.clone', '42', (83, 325, 813, 945), (750, 0, 1000, 156)
-            ))
-        commands = [call.args[0] for call in run_cmd.call_args_list]
-        self.assertEqual(commands[0], "su -c 'am task focus 42'")
-        self.assertIn("input touchscreen swipe 810 942 330 478 450", commands[1])
-        self.assertIn("input touchscreen swipe 208 367 875 42 350", commands[2])
+        # Teleport teardown within TELEPORT_TEARDOWN_SECONDS stays ingame
+        events_tp = events + ['2026-12-16T00:00:14Z,14.0, [FLog::NetworkClient] Client:Disconnect']
+        self.assertEqual(reiya._classify_log_events(events_tp, 40.0)[0], 'ingame')
 
-    def test_auto_sort_launches_all_packages_without_fixed_wait(self):
-        packages = ['free.nokaA', 'free.nokaB']
-        with mock.patch.object(reiya, 'set_landscape_orientation'), \
-             mock.patch.object(reiya, 'get_screen_size', return_value=(1000, 800)), \
-             mock.patch.object(reiya, '_resolve_package_game_id', return_value='12345'), \
-             mock.patch.object(reiya, 'launch_game', return_value=True) as launch, \
-             mock.patch.object(reiya.time, 'sleep') as sleep:
-            reiya.auto_sort_windows(packages=packages, mode='left_stack')
-        self.assertEqual(launch.call_count, 2)
-        self.assertEqual(launch.call_args_list[0].kwargs['bounds'], (500, 0, 750, 156))
-        self.assertEqual(launch.call_args_list[1].kwargs['bounds'], (750, 0, 1000, 156))
-        sleep.assert_not_called()
+        # Real leave after LEAVE_QUIET_SECONDS becomes disconnected
+        events_leave = events + ['2026-12-16T00:00:30Z,30.0, [FLog::NetworkClient] Client:Disconnect']
+        self.assertEqual(reiya._classify_log_events(events_leave, 50.0)[0], 'disconnected')
 
-    def test_activity_tri_state(self):
-        home = 'TASK x com.roblox.client\n  ReactRootView homeactivity'
-        game = 'TASK x com.roblox.client\n  SurfaceView renderview'
-        self.assertIs(reiya.get_app_activity_state('com.roblox.client', home), False)
-        self.assertIs(reiya.get_app_activity_state('com.roblox.client', game), True)
-        self.assertIsNone(reiya.get_app_activity_state('com.roblox.client', ''))
-        self.assertIsNone(reiya.get_app_activity_state('com.roblox.client', 'TASK unrelated'))
+        # Explicit error code 277 -> disconnected
+        events_err = events + ['2026-12-16T00:00:40Z,40.0, Error code: 277']
+        self.assertEqual(reiya._classify_log_events(events_err, 41.0)[0], 'disconnected')
 
-    def test_launch_validation_and_window_apply(self):
+    def test_fastflags_allowlist_and_lowgfx_memoization(self):
+        allowed = reiya.parse_flag_allowlist(reiya.FLAG_ALLOWLIST_FALLBACK)
+        self.assertIn('DFIntDebugFRMQualityLevelOverride', allowed)
+        flags = reiya.build_fastflags({'graphics_preset': 'Lowest', 'ff_custom': {'CustomFlag': 'True'}})
+        self.assertEqual(flags['DFIntDebugFRMQualityLevelOverride'], '1')
+        self.assertEqual(flags['CustomFlag'], 'True')
+
+        old_state = reiya._lowgfx_synced_state
+        try:
+            reiya._lowgfx_synced_state = None
+            ok = subprocess.CompletedProcess('cmd', 0, '', '')
+            with mock.patch.object(reiya, 'run_cmd', return_value=ok) as run_cmd:
+                reiya.sync_lowgfx_script(True)
+                first_calls = run_cmd.call_count
+                reiya.sync_lowgfx_script(True)  # memoized: no extra su forks
+                self.assertEqual(run_cmd.call_count, first_calls)
+                self.assertGreater(first_calls, 0)
+                # Ensure stdin piping was used instead of echo
+                for call in run_cmd.call_args_list:
+                    self.assertNotIn('echo ', call.args[0])
+                    self.assertTrue(call.kwargs.get('input_text'))
+        finally:
+            reiya._lowgfx_synced_state = old_state
+
+    def test_launch_validation(self):
         ok = subprocess.CompletedProcess('cmd', 0, 'Starting: Intent', '')
-        with mock.patch.object(reiya, 'run_cmd', return_value=ok) as run_cmd, \
-             mock.patch.object(reiya, 'apply_window_bounds', return_value=True) as resize:
-            self.assertTrue(reiya.launch_game('com.roblox.client', '12345', (0, 0, 100, 100), True))
-            resize.assert_called_once_with('com.roblox.client', (0, 0, 100, 100))
-            self.assertIn('--windowingMode 5', run_cmd.call_args_list[0].args[0])
+        with mock.patch.object(reiya, 'run_cmd', return_value=ok) as run_cmd:
+            self.assertTrue(reiya.launch_game('com.roblox.client', '12345'))
             self.assertFalse(reiya.launch_game('bad;package', '12345'))
             self.assertFalse(reiya.launch_game('com.roblox.client', '123;rm'))
             self.assertEqual(run_cmd.call_count, 1)
 
-    def test_stop_joins_worker_and_prevents_revival(self):
-        engine = reiya.TerminalRejoinLoop()
-        engine.running = True
-        engine.stop_event = threading.Event()
-        event = engine.stop_event
-        engine.thread = threading.Thread(target=lambda: event.wait(5))
-        engine.thread.start()
-        engine.stop()
-        self.assertTrue(event.is_set())
-        self.assertFalse(engine.thread.is_alive())
-        self.assertFalse(engine.running)
+    def test_parse_curl_http_response_and_private_share_csrf_retry(self):
+        raw = (
+            'HTTP/1.1 100 Continue\r\n\r\n'
+            'HTTP/2 403\r\n'
+            'x-csrf-token: abc123\r\n'
+            'content-type: application/json\r\n\r\n'
+            '{"errors":[]}'
+        )
+        status, headers, body = reiya._parse_curl_http_response(raw)
+        self.assertEqual(status, 403)
+        self.assertEqual(headers['x-csrf-token'], 'abc123')
+        self.assertEqual(body, '{"errors":[]}')
+
+        reiya._private_share_urls.clear()
+        cookie_res = subprocess.CompletedProcess('su', 0, '_|WARNING:-DO-NOT-SHARE-THIS|--abc', '')
+        post_responses = [
+            (403, {'x-csrf-token': 'tok1'}, ''),
+            (200, {}, json.dumps({'privateServerInviteData': {'status': 'Valid', 'placeId': 123456, 'linkCode': 'XYZ99'}})),
+        ]
+        with mock.patch.object(reiya, 'run_cmd', return_value=cookie_res), \
+             mock.patch.object(reiya, '_curl_post', side_effect=post_responses) as curl_post:
+            urls = reiya._resolve_private_share_urls(
+                'free.nokaA', 'roblox://navigation/share_links?code=TESTCODE&type=Server'
+            )
+        self.assertEqual(curl_post.call_count, 2)
+        self.assertEqual(urls[0], 'roblox://placeId=123456&linkCode=XYZ99')
+
+    def test_take_screenshot_uses_run_cmd_and_cleans_up(self):
+        png_bytes = b'\x89PNG\r\n\x1a\nfake-png-data'
+        b64 = base64.b64encode(png_bytes).decode('ascii')
+        res = subprocess.CompletedProcess('su', 0, b64, '')
+        with tempfile.TemporaryDirectory() as td:
+            out_path = str(Path(td) / 'shot.png')
+            with mock.patch.object(reiya, 'run_cmd', return_value=res) as run_cmd:
+                saved = reiya.take_screenshot(out_path)
+            self.assertEqual(saved, out_path)
+            self.assertEqual(Path(out_path).read_bytes(), png_bytes)
+            self.assertIn('rm -f /sdcard/rei_rejoin_webhook.png', run_cmd.call_args.args[0])
+
+    def test_stop_joins_worker_and_handles_failed_root_probe(self):
+        old_cfg = reiya.config
+        try:
+            reiya.config = reiya.validate_config({'selected_packages': ['free.nokaA'], 'rotation_backup': {'accel': '1', 'user': '0'}})
+            engine = reiya.TerminalRejoinLoop()
+            engine.running = True
+            engine.stop_event = threading.Event()
+            event = engine.stop_event
+            engine.thread = threading.Thread(target=lambda: event.wait(5))
+            engine.thread.start()
+            # Failed root probe (None) must NOT restore rotation
+            with mock.patch.object(reiya, 'get_running_packages', return_value=None), \
+                 mock.patch.object(reiya, 'restore_rotation') as restore:
+                engine.stop()
+            restore.assert_not_called()
+            self.assertTrue(event.is_set())
+            self.assertFalse(engine.thread.is_alive())
+            self.assertFalse(engine.running)
+
+            # Confirmed empty set() DOES restore rotation
+            with mock.patch.object(reiya, 'get_running_packages', return_value=set()), \
+                 mock.patch.object(reiya, 'restore_rotation') as restore:
+                engine.stop()
+            restore.assert_called_once()
+        finally:
+            reiya.config = old_cfg
+
+    def test_get_package_username_nonblocking_mode(self):
+        reiya._roblox_username_cache.clear()
+        with mock.patch.object(reiya, 'get_roblox_username') as probe:
+            name = reiya.get_package_username('free.nokaA', {}, 1, allow_probe=False)
+        probe.assert_not_called()
+        self.assertEqual(name, 'nokaA')
+
+    def test_parse_login_cookies_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'cookies.txt'
+            p.write_text('FishIt_Place_ID = 12345\nAccount_ID = _|WARNING:cookie1\n\nPlace_ID = 67890\nAccount_ID = _|WARNING:cookie2\n', encoding='utf-8')
+            parsed = reiya.parse_login_cookies_file(str(p))
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0], {'label': 'FishIt', 'place_id': '12345', 'cookie': '_|WARNING:cookie1'})
+        self.assertEqual(parsed[1], {'label': 'Game', 'place_id': '67890', 'cookie': '_|WARNING:cookie2'})
+
+    def test_maintenance_thread_uses_default_config_interval(self):
+        t = reiya.MaintenanceThread(['free.nokaA'], {}, threading.Event(), lambda _: None)
+        self.assertEqual(t.interval, reiya.DEFAULT_CONFIG['maintenance_interval_hours'] * 3600)
 
     def test_process_ram_parsers(self):
         self.assertEqual(reiya._parse_process_ram_kb('TOTAL PSS: 345,678 TOTAL RSS: 400000'), 345678)
@@ -203,11 +323,14 @@ class EnhancementTests(unittest.TestCase):
     def test_app_ram_sampler_updates_status(self):
         samples = []
         worker = None
+
         def receive(package, ram_mb):
             samples.append((package, ram_mb))
             worker.stop()
+
         worker = reiya.AppRamThread(['com.roblox.client'], 10, receive)
-        with mock.patch.object(reiya, 'get_process_ram', return_value=321):
+        with mock.patch.object(reiya, 'get_process_ram', return_value=321), \
+             mock.patch.object(reiya, 'get_roblox_username', return_value='TestUser'):
             worker.start()
             worker.join(timeout=2)
         self.assertEqual(samples, [('com.roblox.client', 321)])
@@ -228,8 +351,6 @@ class EnhancementTests(unittest.TestCase):
         self.assertIn('App RAM: 321 MB', payload_arg)
 
     def test_dashboard_contains_uptime_and_app_ram(self):
-        import io
-        from contextlib import redirect_stdout
         engine = reiya.TerminalRejoinLoop()
         engine.running = True
         engine.start_time = time.time() - 3661
@@ -239,7 +360,7 @@ class EnhancementTests(unittest.TestCase):
         with mock.patch.object(reiya, 'clear_terminal_screen'), \
              mock.patch.object(reiya, 'get_cpu_usage', return_value=12.5), \
              mock.patch.object(reiya, 'get_ram_usage', return_value=(2.0, 4.0)), \
-             mock.patch.object(reiya, 'get_package_username', return_value='User'), \
+             mock.patch.object(reiya, 'get_package_username', return_value='User') as get_user, \
              redirect_stdout(output):
             thread = threading.Thread(target=engine.render_live_dashboard, args=(cfg,))
             thread.start()
@@ -248,8 +369,12 @@ class EnhancementTests(unittest.TestCase):
             thread.join(timeout=2)
         rendered = output.getvalue()
         self.assertIn('UPTIME: 01h:01m:', rendered)
-        self.assertIn('Stat/RAM', rendered)
-        self.assertIn('In/321M', rendered)
+        self.assertIn('Stat', rendered)
+        self.assertIn('RAM', rendered)
+        self.assertIn('Ingame', rendered)
+        self.assertIn('321M', rendered)
+        self.assertTrue(get_user.called)
+        self.assertIs(get_user.call_args.kwargs.get('allow_probe'), False)
 
 
 if __name__ == '__main__':
