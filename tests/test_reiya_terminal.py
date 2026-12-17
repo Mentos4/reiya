@@ -193,6 +193,31 @@ class EnhancementTests(unittest.TestCase):
         self.assertEqual(flags['FIntDebugTextureManagerSkipMips'], '8')
         self.assertEqual(flags['DFFlagDebugRenderForceTechnologyVoxel'], 'True')
         self.assertEqual(flags['CustomFlag'], 'True')
+        self.assertIn('MasterVolume = 0', reiya.LOWGFX_LUA)
+        self.assertIn('QualityLevel1', reiya.LOWGFX_LUA)
+
+    def test_apply_roblox_basic_settings_mutes_and_sets_lowest_quality(self):
+        orig_xml = (
+            '<roblox version="4"><Item class="UserGameSettings"><Properties>'
+            '<float name="MasterVolume">0.8</float>'
+            '<token name="SavedQualityLevel">7</token>'
+            '</Properties></Item></roblox>'
+        )
+        written = {}
+
+        def fake_run(cmd, timeout=5, input_text=None):
+            if 'cat ' in cmd and 'appData/LocalStorage/GlobalBasicSettings_13.xml' in cmd:
+                return subprocess.CompletedProcess(cmd, 0, orig_xml, '')
+            if 'base64 -d' in cmd:
+                b64 = cmd.split('echo ', 1)[1].split(' | base64 -d', 1)[0]
+                written['xml'] = base64.b64decode(b64).decode('utf-8')
+                return subprocess.CompletedProcess(cmd, 0, '', '')
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+
+        with mock.patch.object(reiya, 'run_cmd', side_effect=fake_run):
+            self.assertTrue(reiya.apply_roblox_basic_settings('free.nokaA', mute_sound=True, lowest_graphics=True))
+        self.assertIn('<float name="MasterVolume">0</float>', written['xml'])
+        self.assertIn('<token name="SavedQualityLevel">1</token>', written['xml'])
 
         old_state = reiya._lowgfx_synced_state
         try:

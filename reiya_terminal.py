@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.88-REI-REJOIN"
-BUILD_TIME = "2026-12-17 13:07:00 UTC"
+BUILD_VERSION = "v6.9.89-REI-REJOIN"
+BUILD_TIME = "2026-12-17 15:30:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 DASHBOARD_INPUT_GRACE_SECONDS = 1.5
@@ -123,6 +123,7 @@ DEFAULT_CONFIG = {
     # Default is 'Lowest' (not 'Off'): applied automatically on every cold launch with no
     # Option 5 configuration needed, so a fresh install actually gets the RAM/CPU savings.
     'graphics_preset': 'Lowest',  # Off / Lowest / Low / Medium / High
+    'mute_sound': True,  # turn off Roblox in-game sound (GlobalBasicSettings_13.xml + LOWGFX_LUA)
     'ff_custom': {},  # raw FastFlag key/value passthrough -- same role as "Your own FastFlags" in PC bootstrapper apps
 }
 
@@ -833,27 +834,34 @@ def build_fastflags(cfg):
 
 # FastFlags cannot remove particles, effects or animations, so the Lowest preset also drops
 # this script into the clone executor's autoexec folder; it runs on every game join.
-LOWGFX_LUA = r"""-- REI REJOIN low graphics. Client-side visuals only; written by the Lowest preset.
+LOWGFX_LUA = r"""-- REI REJOIN super-low graphics & mute. Client-side only; written by the Lowest preset.
 if not game:IsLoaded() then game.Loaded:Wait() end
 local env = (getgenv and getgenv()) or _G
 if env.REI_LOWGFX then return end
 env.REI_LOWGFX = true
 
 local FPS_CAP = 15
-local VIEW_DISTANCE = 200   -- parts farther than this (studs) are not drawn
+local VIEW_DISTANCE = 120   -- parts farther than this (studs) are not drawn
 local BLACK_SCREEN = false  -- true = no 3D drawing at all
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local Lighting = game:GetService("Lighting")
+local SoundService = game:GetService("SoundService")
 local me = Players.LocalPlayer
 
 local capped = type(setfpscap) == "function" and pcall(setfpscap, FPS_CAP)
 if BLACK_SCREEN then pcall(RunService.Set3dRenderingEnabled, RunService, false) end
 pcall(function()
+    local ugs = UserSettings():GetService("UserGameSettings")
+    ugs.MasterVolume = 0
+    ugs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
+end)
+pcall(function()
     local rendering = settings():FindFirstChild("Rendering") or settings().Rendering
     rendering.QualityLevel = Enum.QualityLevel.Level01
     rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level04
+    rendering.EagerBulkExecution = false
 end)
 
 -- O(1) ClassName lookup avoids ~20 IsA() C-bridge calls per descendant on load.
@@ -864,7 +872,23 @@ local REMOVE_CLASS = {
     MaterialVariant = true, Shirt = true, Pants = true, ShirtGraphic = true,
     PointLight = true, SpotLight = true, SurfaceLight = true,
 }
-local removed, stopped, parts, hidden = 0, 0, {}, {}
+local removed, stopped, muted, parts, hidden = 0, 0, 0, {}, {}
+
+local function muteAudio(inst)
+    pcall(function()
+        if inst:IsA("Sound") then
+            inst.Volume = 0
+            inst.Playing = false
+            inst:Stop()
+            muted += 1
+        elseif inst:IsA("SoundGroup") then
+            inst.Volume = 0
+            muted += 1
+        elseif inst:IsA("SoundEffect") then
+            inst.Enabled = false
+        end
+    end)
+end
 
 local function mine(inst)
     local char = me.Character
@@ -885,6 +909,10 @@ local function clean(inst)
     pcall(function()
         if REMOVE_CLASS[inst.ClassName] or inst:IsA("PostEffect") then
             inst:Destroy(); removed += 1; return
+        end
+        if inst:IsA("Sound") or inst:IsA("SoundGroup") or inst:IsA("SoundEffect") then
+            muteAudio(inst)
+            return
         end
         if inst:IsA("Animator") then
             quiet(inst)
@@ -917,6 +945,10 @@ pcall(function()
     Lighting.ShadowSoftness = 0
     Lighting.EnvironmentDiffuseScale = 0
     Lighting.EnvironmentSpecularScale = 0
+    Lighting.Brightness = 1
+    Lighting.ClockTime = 12
+    Lighting.Ambient = Color3.fromRGB(128, 128, 128)
+    Lighting.OutdoorAmbient = Color3.fromRGB(128, 128, 128)
     if sethiddenproperty then pcall(sethiddenproperty, Lighting, "Technology", Enum.Technology.Compatibility) end
     local terrain = workspace.Terrain
     terrain.WaterWaveSize, terrain.WaterWaveSpeed, terrain.WaterReflectance = 0, 0, 0
@@ -924,13 +956,20 @@ pcall(function()
     if sethiddenproperty then sethiddenproperty(terrain, "Decoration", false) end
 end)
 
-for _, root in ipairs({ workspace, Lighting, game:GetService("MaterialService") }) do
+for _, root in ipairs({ workspace, Lighting, SoundService, game:GetService("MaterialService"), game:GetService("ReplicatedStorage") }) do
     root.DescendantAdded:Connect(function(inst) task.defer(clean, inst) end)
     for i, inst in ipairs(root:GetDescendants()) do
         clean(inst)
         if i % 1000 == 0 then task.wait() end
     end
 end
+pcall(function()
+    local pg = me:FindFirstChildOfClass("PlayerGui")
+    if pg then
+        pg.DescendantAdded:Connect(function(inst) task.defer(muteAudio, inst) end)
+        for _, inst in ipairs(pg:GetDescendants()) do muteAudio(inst) end
+    end
+end)
 
 -- Short view distance: hide far parts, a batch per frame.
 local reported = false
@@ -961,8 +1000,8 @@ while true do
         local n = 0
         for _ in pairs(hidden) do n += 1 end
         pcall(writefile, "rei_lowgfx_status.txt", string.format(
-            "removed=%d animations_stopped=%d parts=%d hidden=%d fps_capped=%s",
-            removed, stopped, #parts, n, tostring(capped)))
+            "removed=%d animations_stopped=%d muted=%d parts=%d hidden=%d fps_capped=%s",
+            removed, stopped, muted, #parts, n, tostring(capped)))
     end
     task.wait(2)
 end
@@ -995,10 +1034,49 @@ def sync_lowgfx_script(enabled, force=False):
     if all_ok:
         _lowgfx_synced_state = enabled
 
+def apply_roblox_basic_settings(package, mute_sound=True, lowest_graphics=True):
+    """Patch Roblox's own GlobalBasicSettings_13.xml before cold start so MasterVolume=0
+    (sound off) and SavedQualityLevel=1 (lowest manual graphics quality) take effect natively
+    even before/without an executor. Overwrites in place via echo|base64 -d (vu-safe)."""
+    if not valid_pkg(package) or (not mute_sound and not lowest_graphics):
+        return False
+    candidates = (
+        f"/data/data/{package}/files/appData/LocalStorage/GlobalBasicSettings_13.xml",
+        f"/data/data/{package}/files/GlobalBasicSettings_13.xml",
+    )
+    updated_any = False
+    for path in candidates:
+        xml = run_cmd(f"su -c 'cat {path} 2>/dev/null'", timeout=5).stdout or ''
+        if '<roblox' not in xml:
+            continue
+        new_xml = xml
+        if mute_sound:
+            new_xml = re.sub(
+                r'(<float\s+name="MasterVolume">)[^<]*(</float>)',
+                r'\g<1>0\g<2>',
+                new_xml,
+            )
+        if lowest_graphics:
+            new_xml = re.sub(
+                r'(<token\s+name="SavedQualityLevel">)[^<]*(</token>)',
+                r'\g<1>1\g<2>',
+                new_xml,
+            )
+        if new_xml != xml:
+            payload = base64.b64encode(new_xml.encode('utf-8')).decode('ascii')
+            if run_cmd(f"su -c 'echo {payload} | base64 -d > {path}'", timeout=6).returncode == 0:
+                updated_any = True
+        else:
+            updated_any = True
+    return updated_any
+
 def apply_graphics(package, cfg):
     """Everything the graphics preset needs on disk before `package` cold-starts."""
-    sync_lowgfx_script(cfg.get('graphics_preset', 'Lowest') == 'Lowest')
+    preset = cfg.get('graphics_preset', 'Lowest')
+    mute_sound = cfg.get('mute_sound', True)
+    sync_lowgfx_script(preset == 'Lowest')
     write_client_app_settings(package, build_fastflags(cfg))
+    apply_roblox_basic_settings(package, mute_sound=mute_sound, lowest_graphics=(preset in ('Lowest', 'Low')))
 
 def write_client_app_settings(package, fastflags):
     """Write `fastflags` as Roblox's own ClientAppSettings.json override file inside the
@@ -3303,7 +3381,8 @@ def interactive_menu():
                 ('11', 'Clear ALL App Data on Rejoin (pm clear; may sign out accounts)?', 'bool', 'clear_cache', None),
                 ('12', 'Launch Grace Period (hide Launching status after X seconds)', 'int', 'launch_grace', None),
                 ('13', 'Graphics preset (written to each clone before every cold launch; Lowest = best FPS/least usage, for AFK farming)', 'choice', 'graphics_preset', ['Off', 'Lowest', 'Low', 'Medium', 'High']),
-                ('14', 'Your own FastFlags (raw JSON, overrides the preset; Roblox ignores any flag not on its allowlist)', 'json', 'ff_custom', None),
+                ('14', 'Mute Roblox sound (sets MasterVolume = 0 before launch & in-game)', 'bool', 'mute_sound', None),
+                ('15', 'Your own FastFlags (raw JSON, overrides the preset)', 'json', 'ff_custom', None),
             ]
             while True:
                 print("\n--- [ TIMING & AUTO-REJOIN OPTIONS ] ---")
