@@ -49,10 +49,11 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.84-REI-REJOIN"
-BUILD_TIME = "2026-12-16 15:35:00 UTC"
+BUILD_VERSION = "v6.9.85-REI-REJOIN"
+BUILD_TIME = "2026-12-17 05:25:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
+DASHBOARD_INPUT_GRACE_SECONDS = 1.5
 
 # ==============================================================================
 # DEFAULT PRESETS & CONFIGURATION
@@ -343,7 +344,7 @@ def hold_landscape(seconds=20):
             "su -c 'i=0; while [ $i -lt 5 ]; do "
             "[ \"$(settings get system user_rotation)\" != \"1\" ] && "
             "settings put system accelerometer_rotation 0 && settings put system user_rotation 1; "
-            "i=$((i+1)); [ $i -lt 5 ] && sleep 0.4; done'"
+            "i=$((i+1)); [ $i -lt 5 ] && (sleep 0.4 2>/dev/null || sleep 1); done'"
         )
         def work():
             while not _hold_stop.is_set() and time.time() < _hold_until:
@@ -643,11 +644,10 @@ def set_window_prefs(package, rect):
     x, y, w, h = rect
     for side, value in (('left', x), ('top', y), ('right', x + w), ('bottom', y + h)):
         xml = re.sub(rf'(app_cloner_current_window_{side}" value=")\d+', rf'\g<1>{value}', xml)
-    # Overwrite in place (base64 -d >) via stdin so the file keeps the app's owner/permissions
-    # and large payloads never hit Android's ARG_MAX limit. Go through run_cmd so `su` is mapped
-    # to `vu` on cloud phones that have no su binary.
+    # Overwrite in place (echo | base64 -d >) so the file keeps the app's owner/permissions.
+    # Never rely on stdin piping through `su`/`vu`: `/system/bin/vu` does not forward stdin.
     payload = base64.b64encode(xml.encode('utf-8')).decode('ascii')
-    if run_cmd(f"su -c 'base64 -d > {path}'", timeout=6, input_text=payload).returncode != 0:
+    if run_cmd(f"su -c 'echo {payload} | base64 -d > {path}'", timeout=6).returncode != 0:
         return False
     written = run_cmd(f"su -c 'cat {path}'", timeout=5).stdout or ''
     return all(f'app_cloner_current_window_{side}" value="{value}"' in written
@@ -927,10 +927,8 @@ def sync_lowgfx_script(enabled, force=False):
     all_ok = True
     for directory in LOWGFX_DIRS:
         target = f'"{directory}/rei_lowgfx.txt"'
-        if enabled:
-            res = run_cmd(f"su -c '[ ! -d \"{directory}\" ] || base64 -d > {target}'", timeout=6, input_text=payload)
-        else:
-            res = run_cmd(f"su -c '[ ! -d \"{directory}\" ] || rm -f {target}'", timeout=6)
+        action = f'echo {payload} | base64 -d > {target}' if enabled else f'rm -f {target}'
+        res = run_cmd(f"su -c '[ ! -d \"{directory}\" ] || {action}'", timeout=6)
         if res.returncode != 0:
             all_ok = False
     if all_ok:
@@ -984,11 +982,10 @@ def write_client_app_settings(package, fastflags):
     flags = {FLAG_ALLOWLIST_KEY: get_flag_allowlist(), **fastflags}
     payload = base64.b64encode(json.dumps(flags, sort_keys=True).encode('utf-8')).decode('ascii')
     res = run_cmd(
-        f"su -c 'mkdir -p {directory} && base64 -d > {path} "
+        f"su -c 'mkdir -p {directory} && echo {payload} | base64 -d > {path} "
         f"&& chmod 755 {directory} && chmod 644 {path} "
         f"&& CTX=$(ls -dZ {base_dir} | cut -d\" \" -f1) && chcon -R \"$CTX\" {directory}'",
         timeout=6,
-        input_text=payload,
     )
     return res.returncode == 0
 
@@ -1411,10 +1408,25 @@ def _write_webview_cookies_db(package, local_path):
         return False
     path = _webview_cookies_path(package)
     owner = (run_cmd(f"su -c 'stat -c %U:%G {path}'", timeout=4).stdout or '').strip() or None
-    script = f"rm -f {path}-journal; base64 -d > {path}"
+    if len(payload) <= 65536:
+        script = f"rm -f {path}-journal; echo {payload} | base64 -d > {path}"
+        if owner:
+            script += f"; chown {owner} {path}; chmod 660 {path}"
+        return run_cmd(f"su -c {shlex.quote(script)}", timeout=8).returncode == 0
+    # Chunk large cookie DBs via shell args (never stdin: /system/bin/vu drops stdin).
+    b64_tmp = f"{path}.b64"
+    if run_cmd(f"su -c 'rm -f {b64_tmp} {path}-journal'", timeout=4).returncode != 0:
+        return False
+    for i in range(0, len(payload), 32768):
+        chunk = payload[i:i + 32768]
+        if run_cmd(f"su -c 'printf %s {chunk} >> {b64_tmp}'", timeout=6).returncode != 0:
+            run_cmd(f"su -c 'rm -f {b64_tmp}'", timeout=4)
+            return False
+    finish = f"base64 -d {b64_tmp} > {path}; rc=$?; rm -f {b64_tmp}"
     if owner:
-        script += f"; chown {owner} {path}; chmod 660 {path}"
-    return run_cmd(f"su -c {shlex.quote(script)}", timeout=8, input_text=payload).returncode == 0
+        finish += f"; chown {owner} {path}; chmod 660 {path}"
+    finish += "; exit $rc"
+    return run_cmd(f"su -c {shlex.quote(finish)}", timeout=8).returncode == 0
 
 def webview_store_exists(package):
     """True if the clone's WebView Cookies file exists at all. It's only created the
@@ -2586,6 +2598,8 @@ class TerminalRejoinLoop:
         input_fd = None
         saved_terminal_mode = None
         termios_module = None
+        stdin_eof = False
+        dashboard_started = time.monotonic()
         try:
             if os.name == 'posix':
                 import termios
@@ -2594,6 +2608,8 @@ class TerminalRejoinLoop:
                 if os.isatty(candidate_fd):
                     saved_terminal_mode = termios.tcgetattr(candidate_fd)
                     tty.setcbreak(candidate_fd)
+                    # Discard any leftover CR/LF from pressing Enter on "Select option: 8".
+                    termios.tcflush(candidate_fd, termios.TCIFLUSH)
                     input_fd = candidate_fd
                     termios_module = termios
 
@@ -2664,20 +2680,23 @@ class TerminalRejoinLoop:
                 deadline = frame_started + refresh_interval
                 while self.running and time.monotonic() < deadline:
                     wait_time = min(0.1, max(0.0, deadline - time.monotonic()))
+                    accept_stop_key = (time.monotonic() - dashboard_started) >= DASHBOARD_INPUT_GRACE_SECONDS
                     if input_fd is not None:
                         rlist, _, _ = select.select([input_fd], [], [], wait_time)
                         if rlist:
                             key = os.read(input_fd, 1)
-                            if key in (b'\r', b'\n'):
+                            if key in (b'\r', b'\n') and accept_stop_key:
                                 self.stop()
                                 break
-                            # Ignore stray keys and terminal escape sequences. They are
-                            # common on Android soft keyboards and must not stop monitoring.
-                    elif os.name == 'posix':
+                            # Ignore stray keys, terminal escape sequences, and any late
+                            # double-Enter from selecting Option 8 during the startup grace window.
+                    elif os.name == 'posix' and not stdin_eof:
                         rlist, _, _ = select.select([sys.stdin], [], [], wait_time)
                         if rlist:
                             line = sys.stdin.readline()
-                            if line in ('\n', '\r', '\r\n', ''):
+                            if line == '':
+                                stdin_eof = True
+                            elif line in ('\n', '\r', '\r\n') and accept_stop_key:
                                 self.stop()
                                 break
                     else:
@@ -3290,18 +3309,18 @@ def interactive_menu():
             if rejoin_engine.start(config):
                 rejoin_engine.render_live_dashboard(config)
                 rejoin_engine.stop()
+                try:
+                    import termios
+                    termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+                    if os.name == 'posix':
+                        os.system('stty sane 2>/dev/null')
+                except Exception:
+                    pass
+                print("\n[+] Stopped Auto Rejoin and returned to Main Menu.")
+                time.sleep(0.5)
             else:
                 print("\n[!] Auto Rejoin could not start. Check package selection and see the activity log.")
                 pause()
-            try:
-                import termios
-                termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
-                if os.name == 'posix':
-                    os.system('stty sane 2>/dev/null')
-            except Exception:
-                pass
-            print("\n[+] Stopped Auto Rejoin and returned to Main Menu.")
-            time.sleep(0.5)
 
         elif choice == '9':
             rejoin_engine.stop()

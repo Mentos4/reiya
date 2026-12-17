@@ -132,7 +132,7 @@ class EnhancementTests(unittest.TestCase):
         finally:
             reiya._screen_size_cache, reiya._title_bar_px = old_screen, old_title
 
-    def test_set_window_prefs_uses_stdin_payload(self):
+    def test_set_window_prefs_uses_echo_base64_for_vu_compat(self):
         orig_xml = (
             '<map>'
             '<int name="app_cloner_current_window_left" value="0" />'
@@ -144,12 +144,13 @@ class EnhancementTests(unittest.TestCase):
         written_xml = {}
 
         def fake_run(cmd, timeout=5, input_text=None):
+            self.assertIsNone(input_text)
             if 'cat ' in cmd:
                 return subprocess.CompletedProcess(cmd, 0, written_xml.get('xml', orig_xml), '')
             if 'base64 -d' in cmd:
-                self.assertNotIn('echo ', cmd)
-                self.assertIsNotNone(input_text)
-                written_xml['xml'] = base64.b64decode(input_text).decode('utf-8')
+                self.assertIn('echo ', cmd)
+                b64 = cmd.split('echo ', 1)[1].split(' | base64 -d', 1)[0]
+                written_xml['xml'] = base64.b64decode(b64).decode('utf-8')
                 return subprocess.CompletedProcess(cmd, 0, '', '')
             return subprocess.CompletedProcess(cmd, 1, '', '')
 
@@ -196,10 +197,10 @@ class EnhancementTests(unittest.TestCase):
                 reiya.sync_lowgfx_script(True)  # memoized: no extra su forks
                 self.assertEqual(run_cmd.call_count, first_calls)
                 self.assertGreater(first_calls, 0)
-                # Ensure stdin piping was used instead of echo
+                # Ensure echo | base64 -d is used (vu does not forward stdin)
                 for call in run_cmd.call_args_list:
-                    self.assertNotIn('echo ', call.args[0])
-                    self.assertTrue(call.kwargs.get('input_text'))
+                    self.assertIn('echo ', call.args[0])
+                    self.assertIsNone(call.kwargs.get('input_text'))
         finally:
             reiya._lowgfx_synced_state = old_state
 
@@ -375,6 +376,32 @@ class EnhancementTests(unittest.TestCase):
         self.assertIn('321M', rendered)
         self.assertTrue(get_user.called)
         self.assertIs(get_user.call_args.kwargs.get('allow_probe'), False)
+
+    def test_dashboard_ignores_startup_enter_and_stops_after_grace(self):
+        engine = reiya.TerminalRejoinLoop()
+        engine.running = True
+        engine.start_time = time.time()
+        cfg = dict(reiya.DEFAULT_CONFIG, selected_packages=['com.roblox.client'], dashboard_refresh_interval=0.5)
+        output = io.StringIO()
+        # Simulate non-tty POSIX stdin returning a stray newline during grace, then EOF
+        fake_stdin = mock.Mock()
+        fake_stdin.readline.side_effect = ['\n', '']
+        with mock.patch.object(reiya, 'DASHBOARD_INPUT_GRACE_SECONDS', 0.3), \
+             mock.patch.object(reiya.os, 'name', 'posix'), \
+             mock.patch.object(reiya.sys, 'stdin', fake_stdin), \
+             mock.patch.object(reiya.os, 'isatty', return_value=False), \
+             mock.patch.object(reiya.select, 'select', return_value=([fake_stdin], [], [])), \
+             mock.patch.object(reiya, 'get_cpu_usage', return_value=5.0), \
+             mock.patch.object(reiya, 'get_ram_usage', return_value=(1.0, 4.0)), \
+             mock.patch.object(reiya, 'get_package_username', return_value='User'), \
+             redirect_stdout(output):
+            thread = threading.Thread(target=engine.render_live_dashboard, args=(cfg,))
+            thread.start()
+            time.sleep(0.15)
+            # Stray startup Enter + EOF must NOT have stopped the engine
+            self.assertTrue(engine.running)
+            engine.running = False
+            thread.join(timeout=2)
 
 
 if __name__ == '__main__':
