@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.87-REI-REJOIN"
-BUILD_TIME = "2026-12-17 13:05:00 UTC"
+BUILD_VERSION = "v6.9.88-REI-REJOIN"
+BUILD_TIME = "2026-12-17 13:07:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 DASHBOARD_INPUT_GRACE_SECONDS = 1.5
@@ -682,6 +682,7 @@ def place_packages(packages):
 GRAPHICS_PRESETS = {
     'Off': {},
     'Lowest': {
+        # Signed-allowlist flags (applied on all Roblox builds):
         'DFIntDebugFRMQualityLevelOverride': '1',                       # quality slider, 1 (lowest) .. 21 (highest)
         'FIntDebugForceMSAASamples': '0',                               # no anti-aliasing
         'DFFlagDisableDPIScale': 'True',                                # render at 1x native scale instead of high-DPI scaling
@@ -696,6 +697,31 @@ GRAPHICS_PRESETS = {
         'DFIntCSGLevelOfDetailSwitchingDistanceL34': '0',
         'DFFlagDebugPauseVoxelizer': 'True',                            # stop lighting voxel updates
         'FFlagDebugSkyGray': 'True',                                    # flat gray sky
+        # Extended FPS optimization flags (applied on builds/clones without strict allowlist filtering):
+        'FFlagDisablePostFx': 'True',                                   # disable bloom, blur, sunrays, color correction, DOF
+        'FIntRenderShadowIntensity': '0',                               # disable shadows
+        'FIntRenderShadowmapBias': '0',
+        'DFFlagDebugRenderForceTechnologyVoxel': 'True',                # force lightest Voxel lighting engine
+        'FFlagDebugForceFutureIsBrightPhase2': 'False',
+        'FFlagDebugForceFutureIsBrightPhase3': 'False',
+        'FIntRenderLocalLightUpdatesMax': '0',                          # stop dynamic local light updates
+        'FIntRenderLocalLightUpdatesMin': '0',
+        'FIntRenderLocalLightFadeInMs': '0',
+        'FIntDebugTextureManagerSkipMips': '8',                         # skip high-res texture mipmaps (huge VRAM/GPU savings)
+        'DFIntTextureCompositorActiveJobs': '1',                        # minimize texture compositor threads
+        'FIntRenderGrassDetailStrands': '0',                            # zero grass detail strands
+        'FFlagGlobalWindRendering': 'False',                            # disable global wind rendering
+        'FFlagGlobalWindActivated': 'False',
+        'FFlagFastGPULightCulling3': 'True',                            # faster GPU light culling
+        'DFIntCullFactorPixelThresholdMainViewHighQuality': '10000',    # aggressive small-object culling
+        'DFIntCullFactorPixelThresholdMainViewLowQuality': '10000',
+        'DFIntCullFactorPixelThresholdShadowMapHighQuality': '10000',
+        'DFIntCullFactorPixelThresholdShadowMapLowQuality': '10000',
+        'FIntTerrainArraySliceSize': '4',                               # smaller terrain update slices
+        'DFFlagEnableSoundPreloading': 'False',                         # skip preloading unused audio/meshes/textures
+        'DFFlagEnableMeshPreloading2': 'False',
+        'DFFlagEnableTexturePreloading': 'False',
+        'DFIntNumAssetsMaxToPreload': '0',
     },
     'Low': {
         'DFIntDebugFRMQualityLevelOverride': '4',
@@ -707,11 +733,18 @@ GRAPHICS_PRESETS = {
         'FIntFRMMinGrassDistance': '0',
         'FIntGrassMovementReducedMotionFactor': '0',
         'DFIntCSGLevelOfDetailSwitchingDistance': '0',
+        'FFlagDisablePostFx': 'True',
+        'FIntRenderShadowIntensity': '0',
+        'DFFlagDebugRenderForceTechnologyVoxel': 'True',
+        'FIntDebugTextureManagerSkipMips': '4',
+        'FFlagGlobalWindRendering': 'False',
+        'FFlagFastGPULightCulling3': 'True',
     },
     'Medium': {
         'DFIntDebugFRMQualityLevelOverride': '10',
         'DFFlagTextureQualityOverrideEnabled': 'True',
         'DFIntTextureQualityOverride': '2',
+        'FFlagFastGPULightCulling3': 'True',
     },
     'High': {
         'DFIntDebugFRMQualityLevelOverride': '18',                      # near-max, still pinned
