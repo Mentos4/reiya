@@ -181,10 +181,17 @@ class EnhancementTests(unittest.TestCase):
         self.assertEqual(reiya._classify_log_events(events_err, 41.0)[0], 'disconnected')
 
     def test_fastflags_allowlist_and_lowgfx_memoization(self):
-        allowed = reiya.parse_flag_allowlist(reiya.FLAG_ALLOWLIST_FALLBACK)
+        allowed = set(reiya.parse_flag_allowlist(reiya.FLAG_ALLOWLIST_FALLBACK))
         self.assertIn('DFIntDebugFRMQualityLevelOverride', allowed)
+        # Every preset flag must be on Roblox's signed allowlist (otherwise Roblox drops it).
+        for preset_name, preset_flags in reiya.GRAPHICS_PRESETS.items():
+            for flag_name in preset_flags:
+                self.assertIn(flag_name, allowed, f'{preset_name} contains disallowed flag {flag_name}')
         flags = reiya.build_fastflags({'graphics_preset': 'Lowest', 'ff_custom': {'CustomFlag': 'True'}})
         self.assertEqual(flags['DFIntDebugFRMQualityLevelOverride'], '1')
+        self.assertEqual(flags['DFFlagDisableDPIScale'], 'True')
+        self.assertEqual(flags['DFIntCSGLevelOfDetailSwitchingDistance'], '0')
+        self.assertEqual(flags['FIntGrassMovementReducedMotionFactor'], '0')
         self.assertEqual(flags['CustomFlag'], 'True')
 
         old_state = reiya._lowgfx_synced_state

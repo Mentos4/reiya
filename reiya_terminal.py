@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.86-REI-REJOIN"
-BUILD_TIME = "2026-12-17 05:45:00 UTC"
+BUILD_VERSION = "v6.9.87-REI-REJOIN"
+BUILD_TIME = "2026-12-17 13:05:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 DASHBOARD_INPUT_GRACE_SECONDS = 1.5
@@ -684,23 +684,29 @@ GRAPHICS_PRESETS = {
     'Lowest': {
         'DFIntDebugFRMQualityLevelOverride': '1',                       # quality slider, 1 (lowest) .. 21 (highest)
         'FIntDebugForceMSAASamples': '0',                               # no anti-aliasing
+        'DFFlagDisableDPIScale': 'True',                                # render at 1x native scale instead of high-DPI scaling
         'DFFlagTextureQualityOverrideEnabled': 'True',
-        'DFIntTextureQualityOverride': '1',                             # 1=Low, 2=Med, 3=High
+        'DFIntTextureQualityOverride': '0',                             # 0=Lowest, 1=Low, 2=Med, 3=High
         'FIntFRMMaxGrassDistance': '0',                                 # remove grass
         'FIntFRMMinGrassDistance': '0',
-        'DFIntCSGLevelOfDetailSwitchingDistanceL12': '0',               # force low-poly 3D models
+        'FIntGrassMovementReducedMotionFactor': '0',                    # disable grass wind-sway motion
+        'DFIntCSGLevelOfDetailSwitchingDistance': '0',                  # force lowest-poly CSG 3D models at all distances
+        'DFIntCSGLevelOfDetailSwitchingDistanceL12': '0',
         'DFIntCSGLevelOfDetailSwitchingDistanceL23': '0',
         'DFIntCSGLevelOfDetailSwitchingDistanceL34': '0',
         'DFFlagDebugPauseVoxelizer': 'True',                            # stop lighting voxel updates
         'FFlagDebugSkyGray': 'True',                                    # flat gray sky
     },
     'Low': {
-        'DFIntDebugFRMQualityLevelOverride': '6',
+        'DFIntDebugFRMQualityLevelOverride': '4',
         'FIntDebugForceMSAASamples': '0',
+        'DFFlagDisableDPIScale': 'True',
         'DFFlagTextureQualityOverrideEnabled': 'True',
         'DFIntTextureQualityOverride': '1',
         'FIntFRMMaxGrassDistance': '0',
         'FIntFRMMinGrassDistance': '0',
+        'FIntGrassMovementReducedMotionFactor': '0',
+        'DFIntCSGLevelOfDetailSwitchingDistance': '0',
     },
     'Medium': {
         'DFIntDebugFRMQualityLevelOverride': '10',
@@ -811,10 +817,20 @@ local me = Players.LocalPlayer
 
 local capped = type(setfpscap) == "function" and pcall(setfpscap, FPS_CAP)
 if BLACK_SCREEN then pcall(RunService.Set3dRenderingEnabled, RunService, false) end
+pcall(function()
+    local rendering = settings():FindFirstChild("Rendering") or settings().Rendering
+    rendering.QualityLevel = Enum.QualityLevel.Level01
+    rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level04
+end)
 
-local REMOVE = { "ParticleEmitter", "Trail", "Beam", "Smoke", "Fire", "Sparkles", "Explosion",
-    "PostEffect", "Atmosphere", "Clouds", "Sky", "Decal", "SurfaceAppearance", "Highlight",
-    "MaterialVariant", "Shirt", "Pants", "ShirtGraphic" }
+-- O(1) ClassName lookup avoids ~20 IsA() C-bridge calls per descendant on load.
+local REMOVE_CLASS = {
+    ParticleEmitter = true, Trail = true, Beam = true, Smoke = true, Fire = true,
+    Sparkles = true, Explosion = true, Atmosphere = true, Clouds = true, Sky = true,
+    Decal = true, Texture = true, SurfaceAppearance = true, Highlight = true,
+    MaterialVariant = true, Shirt = true, Pants = true, ShirtGraphic = true,
+    PointLight = true, SpotLight = true, SurfaceLight = true,
+}
 local removed, stopped, parts, hidden = 0, 0, {}, {}
 
 local function mine(inst)
@@ -834,8 +850,8 @@ end
 
 local function clean(inst)
     pcall(function()
-        for _, class in ipairs(REMOVE) do
-            if inst:IsA(class) then inst:Destroy(); removed += 1; return end
+        if REMOVE_CLASS[inst.ClassName] or inst:IsA("PostEffect") then
+            inst:Destroy(); removed += 1; return
         end
         if inst:IsA("Animator") then
             quiet(inst)
@@ -864,8 +880,14 @@ end
 
 pcall(function()
     Lighting.GlobalShadows = false
+    Lighting.FogEnd = 9e9
+    Lighting.ShadowSoftness = 0
+    Lighting.EnvironmentDiffuseScale = 0
+    Lighting.EnvironmentSpecularScale = 0
+    if sethiddenproperty then pcall(sethiddenproperty, Lighting, "Technology", Enum.Technology.Compatibility) end
     local terrain = workspace.Terrain
     terrain.WaterWaveSize, terrain.WaterWaveSpeed, terrain.WaterReflectance = 0, 0, 0
+    terrain.WaterTransparency = 0
     if sethiddenproperty then sethiddenproperty(terrain, "Decoration", false) end
 end)
 
@@ -912,7 +934,13 @@ while true do
     task.wait(2)
 end
 """
-LOWGFX_DIRS = ('/sdcard/Arceus X/Autoexec', '/sdcard/Delta/Autoexecute')
+LOWGFX_DIRS = (
+    '/sdcard/Arceus X/Autoexec',
+    '/sdcard/Delta/Autoexecute',
+    '/sdcard/Codex/Autoexec',
+    '/sdcard/Fluxus/Autoexec',
+    '/sdcard/Hydrogen/Autoexec',
+)
 _lowgfx_synced_state = None
 
 def sync_lowgfx_script(enabled, force=False):
