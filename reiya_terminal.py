@@ -49,8 +49,8 @@ def print(*args, **kwargs):
     _builtin_print(*args, **kwargs)
 
 # Script version & timestamp
-BUILD_VERSION = "v6.9.85-REI-REJOIN"
-BUILD_TIME = "2026-12-17 05:25:00 UTC"
+BUILD_VERSION = "v6.9.86-REI-REJOIN"
+BUILD_TIME = "2026-12-17 05:45:00 UTC"
 CACHE_CLEAR_INTERVAL_SECONDS = 5 * 60 * 60
 CLONE_LAUNCH_DELAY_SECONDS = 5
 DASHBOARD_INPUT_GRACE_SECONDS = 1.5
@@ -984,7 +984,8 @@ def write_client_app_settings(package, fastflags):
     res = run_cmd(
         f"su -c 'mkdir -p {directory} && echo {payload} | base64 -d > {path} "
         f"&& chmod 755 {directory} && chmod 644 {path} "
-        f"&& CTX=$(ls -dZ {base_dir} | cut -d\" \" -f1) && chcon -R \"$CTX\" {directory}'",
+        f"&& CTX=$(ls -dZ {base_dir} 2>/dev/null | cut -d\" \" -f1); "
+        f"[ -n \"$CTX\" ] && [ \"$CTX\" != \"?\" ] && chcon -R \"$CTX\" {directory} || true'",
         timeout=6,
     )
     return res.returncode == 0
@@ -2515,7 +2516,7 @@ class TerminalRejoinLoop:
             taller than the terminal would still scroll it, so keep only the bottom rows that fit
             (the table and activity log, not the title banner)."""
             try:
-                rows = os.get_terminal_size().lines
+                rows = os.get_terminal_size().lines or 24
             except OSError:
                 rows = 24
             lines = frame_lines[-max(1, rows - 1):]
